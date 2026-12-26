@@ -3117,6 +3117,1270 @@ jobs:
         grep -Fq 'ipa-watch-theme-gallery' ios/Sources/WatchLiquidActions.swift
         test -s ios/Sources/MotionTrackedAppSwipe.swift
         echo 'Native Motion Lab presentation and state tests integrated.'
+    - name: Apply Motion Lab physical iPhone feedback and platform fixes
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/radar-v2.py" <<'IPA_MOTION13_PATCH_0'
+        #!/usr/bin/env python3
+        """Private IPA Watch Beta13: larger, deliberate native Check All radar.
+        
+        Run after the Beta12 radar script/overlays. Display-only changes to WatchView:
+        the existing completion model, work scheduling and results remain untouched.
+        """
+        from pathlib import Path
+        import sys
+        
+        root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+        file = root / "ios/Sources/WatchView.swift"
+        s = file.read_text()
+        original = s
+        
+        def replace_unique(before, after, label):
+            global s
+            if s.count(before) != 1:
+                raise SystemExit(f"Radar v2 {label}: expected one anchor, got {s.count(before)}")
+            s = s.replace(before, after, 1)
+        
+        def replace_section(start, end, new, label):
+            global s
+            if s.count(start) != 1 or s.count(end) != 1:
+                raise SystemExit(f"Radar v2 {label}: section anchors not unique")
+            first = s.index(start)
+            last = s.index(end, first)
+            s = s[:first] + new + s[last:]
+        
+        helper = r'''    // The latest real completions, in the store's order. A bounded lookup
+            // avoids building a dictionary for thousands of catalog records.
+            private func checkRadar(_ progress: WatchStore.CheckProgress) -> some View {
+                let ids = Array(progress.checkedIDs.suffix(6))
+                let wanted = Set(ids)
+                var matching = [String: TrackedApp]()
+                if !wanted.isEmpty {
+                    for app in store.apps {
+                        let id = app.id
+                        if wanted.contains(id), matching[id] == nil {
+                            matching[id] = app
+                            if matching.count == wanted.count { break }
+                        }
+                    }
+                }
+                let first = max(0, progress.checkedIDs.count - ids.count)
+                let markers = ids.enumerated().compactMap { offset, id -> IPACheckRadarMarker? in
+                    guard let app = matching[id] else { return nil }
+                    let outcome: IPACheckRadarOutcome
+                    if store.errors[id] != nil || store.checkReviewReason(app) != nil || app.release == nil {
+                        outcome = .review
+                    } else if app.hasUpdate {
+                        outcome = .update
+                    } else if isUpToDate(app), app.release.map({ app.comparison(with: $0) != .buildUnverified }) == true {
+                        outcome = .current
+                    } else {
+                        outcome = .neutral
+                    }
+                    return IPACheckRadarMarker(app: app, slot: (first + offset) % 6, outcome: outcome)
+                }
+        
+                let fraction = min(1, max(0, Double(progress.overallCompleted) / Double(max(progress.overallTotal, 1))))
+                // Home and Updates share this list; while another tab, sheet or editor
+                // covers the radar its animations have no work to do. The check itself
+                // continues independently, including background continuation.
+                let animate = progress.active && store.checkingAll && scenePhase == .active &&
+                    (page == .apps || page == .updates) && presentation == nil &&
+                    showcaseRoute == nil && !showAppFolderEditor && !presentingWhatsNew && !presentingSelfUpdate
+                return IPACheckRadarPanel(markers: markers, scanning: progress.active, active: animate,
+                                          fraction: fraction, completed: progress.completed,
+                                          total: progress.total, accent: themeAccent)
+                    .padding(.vertical, 8)
+                    // The original accessible progress, counts, disclosures and errors
+                    // below still describe and control actual work.
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+        
+        '''
+        replace_section('    // This is display-only: checkedIDs is the store\'s real, persisted completion\n',
+                        '    @ViewBuilder\n    private var checkActivity: some View {',
+                        helper, 'panel integration')
+        
+        panel = r'''
+        // A centered, full-width dial (up to 264pt on iPhone) followed by a bounded,
+        // bottom-fed stream. The stream changes only when real checkedIDs change.
+        private struct IPACheckRadarPanel: View {
+            let markers: [IPACheckRadarMarker]
+            let scanning: Bool
+            let active: Bool
+            let fraction: Double
+            let completed: Int
+            let total: Int
+            let accent: Color
+        
+            private var maximumDiameter: CGFloat { scanning ? 264 : 204 }
+        
+            var body: some View {
+                VStack(spacing: 13) {
+                    GeometryReader { geometry in
+                        let side = min(maximumDiameter, max(0, geometry.size.width))
+                        if side >= 90 {
+                            IPACheckRadar(markers: markers, active: active, fraction: fraction,
+                                          accent: accent, diameter: side)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                        }
+                    }
+                    .frame(height: maximumDiameter)
+        
+                    HStack(spacing: 8) {
+                        Text(scanning ? LocalizedStringKey("checking") : LocalizedStringKey("refresh"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text(verbatim: "\(completed)/\(total)")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .monospacedDigit()
+                            .minimumScaleFactor(0.75)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+        
+                    if scanning || !markers.isEmpty {
+                        IPACheckRadarNameStream(markers: markers, scanning: scanning,
+                                                active: active, accent: accent)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        
+        private struct IPACheckRadarNameStream: View {
+            let markers: [IPACheckRadarMarker]
+            let scanning: Bool
+            let active: Bool
+            let accent: Color
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+            @Environment(\.scenePhase) private var scenePhase
+            @State private var visible = false
+        
+            private var shown: [IPACheckRadarMarker] { Array(markers.suffix(scanning ? 4 : 3)) }
+            private var animates: Bool { active && visible && scenePhase == .active && !reduceMotion }
+            private var rowHeight: CGFloat { 34 }
+            private var streamHeight: CGFloat {
+                CGFloat(scanning ? 4 : 3) * rowHeight + CGFloat(scanning ? 3 : 2) * 5
+            }
+        
+            var body: some View {
+                VStack(spacing: 5) {
+                    if shown.isEmpty {
+                        Text("checking")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        // As each actual result is appended its name enters from below.
+                        // Identity remains the real app ID, so earlier results move up
+                        // naturally and the oldest falls out of this bounded window.
+                        ForEach(shown) { marker in
+                            nameRow(marker)
+                                .transition(animates
+                                    ? .asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
+                                                  removal: .move(edge: .top).combined(with: .opacity))
+                                    : .identity)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: streamHeight, alignment: .bottom)
+                .clipped()
+                .animation(animates ? .easeOut(duration: 0.34) : nil, value: shown.map(\.id))
+                .onAppear { visible = true }
+                .onDisappear { visible = false }
+            }
+        
+            private func nameRow(_ marker: IPACheckRadarMarker) -> some View {
+                let tint = marker.outcome.tint(accent: accent)
+                return HStack(spacing: 8) {
+                    Image(systemName: marker.outcome.symbol)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .frame(width: 19)
+                    Text(verbatim: marker.app.displayName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .layoutPriority(2)
+                    Spacer(minLength: 4)
+                    if let key = marker.outcome.label {
+                        Text(LocalizedStringKey(key))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(tint)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: rowHeight)
+                .background {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(uiColor: .secondarySystemBackground).opacity(0.58))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(accent.opacity(0.12), lineWidth: 0.75)
+                        }
+                }
+            }
+        }
+        
+        '''
+        replace_unique('private struct IPACheckRadar: View {', panel + 'private struct IPACheckRadar: View {', 'centered panel and names stream')
+        
+        replace_unique('    private var markerSize: CGFloat { diameter > 130 ? 26 : 22 }',
+                       '    private var markerSize: CGFloat { min(39, max(23, diameter * 0.145)) }',
+                       'scale artwork with dial')
+        replace_unique('''            ForEach(0..<3) { index in
+                        Circle()
+                            .strokeBorder(accent.opacity(0.25), lineWidth: 0.85)
+                            .frame(width: diameter * (0.25 + CGFloat(index) * 0.25),
+                                   height: diameter * (0.25 + CGFloat(index) * 0.25))
+                    }''',
+                       '''            ForEach(0..<4) { index in
+                        let size = diameter * (0.21 + CGFloat(index) * 0.21)
+                        Circle()
+                            .strokeBorder(accent.opacity(0.28), lineWidth: 0.9)
+                            .frame(width: size, height: size)
+                    }''', 'expanded radar rings')
+        replace_unique('''                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: fraction)
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: diameter > 130 ? 19 : 15, weight: .semibold))''',
+                       '''                .animation(active && !reduceMotion ? .easeOut(duration: 0.22) : nil, value: fraction)
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: min(28, max(16, diameter * 0.105)), weight: .semibold))''',
+                       'ring and hub scaling')
+        replace_unique('''                    .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(tint)
+                            .padding(1)
+                            .background(Circle().fill(Color(uiColor: .secondarySystemBackground)))
+                            .offset(x: 3, y: 3)''',
+                       '''                    .font(.system(size: max(10, markerSize * 0.35), weight: .bold))
+                            .foregroundStyle(tint)
+                            .padding(1.5)
+                            .background(Circle().fill(Color(uiColor: .secondarySystemBackground)))
+                            .offset(x: 3, y: 3)''',
+                       'scale status symbol with artwork')
+        
+        sweep = r'''private struct IPACheckRadarSweep: View {
+            let accent: Color
+            let active: Bool
+            @Environment(\.scenePhase) private var scenePhase
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+            @State private var visible = false
+            @State private var cycleStarted = Date()
+            private let sweepPeriod: TimeInterval = 8.0
+        
+            private var shouldSweep: Bool {
+                active && visible && scenePhase == .active && !reduceMotion
+            }
+        
+            var body: some View {
+                ZStack {
+                    Color.clear
+                    if shouldSweep {
+                        // A single inexpensive gradient is the only per-frame view.
+                        // App artwork, names/results and the parent list are outside it.
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                            let elapsed = max(0, context.date.timeIntervalSince(cycleStarted))
+                            let angle = elapsed.truncatingRemainder(dividingBy: sweepPeriod) / sweepPeriod * 360 - 90
+                            Circle()
+                                .fill(AngularGradient(gradient: Gradient(stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .clear, location: 0.71),
+                                    .init(color: accent.opacity(0.08), location: 0.82),
+                                    .init(color: accent.opacity(0.41), location: 0.985),
+                                    .init(color: accent.opacity(0.6), location: 0.995),
+                                    .init(color: .clear, location: 1)
+                                ]), center: .center))
+                                .rotationEffect(.degrees(angle))
+                        }
+                    }
+                }
+                .onAppear {
+                    cycleStarted = Date()
+                    visible = true
+                }
+                .onDisappear { visible = false }
+                .onChange(of: shouldSweep) { enabled in
+                    if enabled { cycleStarted = Date() }
+                }
+            }
+        }
+        
+        '''
+        replace_section('private struct IPACheckRadarSweep: View {',
+                        '// No AsyncImage/network request in this scrolling/high-frequency surface.',
+                        sweep, 'period and visibility gating')
+        
+        # Demonstrate that the original progress/result area (including all accessible
+        # counts and controls) remains byte-identical, as does artwork lookup.
+        def get_section(text, first, last):
+            return text[text.index(first):text.index(last, text.index(first))]
+        assert get_section(original, '    @ViewBuilder\n    private var checkActivity: some View {',
+                           '    private func checkFailureRow(') == get_section(
+                               s, '    @ViewBuilder\n    private var checkActivity: some View {',
+                               '    private func checkFailureRow(')
+        assert get_section(original, 'private struct IPACheckRadarIcon: View {',
+                           'private struct ActivitySheet: UIViewControllerRepresentable {') == get_section(
+                               s, 'private struct IPACheckRadarIcon: View {',
+                               'private struct ActivitySheet: UIViewControllerRepresentable {')
+        assert 'progress.checkedIDs.suffix(6)' in s
+        assert 'Array(markers.suffix(scanning ? 4 : 3))' in s
+        assert 'sweepPeriod: TimeInterval = 8.0' in s
+        assert 'active && visible && scenePhase == .active && !reduceMotion' in s
+        assert 'let completed = await store.checkAll()' in s
+        file.write_text(s)
+        print("PASS Beta13 radar: centered 264pt dial, 8s sweep, <=4 actual rolling check names; progress, results and cached icon path retained")
+        
+        IPA_MOTION13_PATCH_0
+        echo '61bc78c6ec6e0e5dbd73b46c0ca5246f5f175f89a30391817f9f7afe157faa69  '"$RUNNER_TEMP/radar-v2.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/radar-v2.py"
+        cat > "$RUNNER_TEMP/minis-platform.py" <<'IPA_MOTION13_PATCH_1'
+        from pathlib import Path
+        import sys
+        root=Path(sys.argv[1]) if len(sys.argv)>1 else Path(".")
+        def replace(path, old, new):
+            p=root/path; s=p.read_text()
+            assert s.count(old)==1, (path,s.count(old),old)
+            p.write_text(s.replace(old,new))
+        r='ios/Sources/ReleaseClient.swift'
+        replace(r,'?? iTorrentReleaseVersion(tag, repo: repo)?.version ?? VersionParts(tag)', '?? iTorrentReleaseVersion(tag, repo: repo)?.version ?? minisReleaseVersion(tag, repo: repo)?.version ?? VersionParts(tag)')
+        replace(r,'''func repositoryIPA(_ asset: Release.Asset, repo: String, platform: AppPlatform) -> Bool {
+            guard githubURL(asset.url) else { return false }
+            // The SideStore-tvOS companion itself is an iPhone application.
+            if repo == "hubzzzgr/sidestore-tvos" { return platform == .iOS && isAppIPA(asset.name) }
+            if platform == .iOS { return isAppIPA(asset.name) }
+            return isPlatformIPA(asset.name, url: asset.url, platform: platform,
+                                 defaultPlatform: AppPlatform.hint(repo) ?? .iOS)
+        }''',r'''func nonAppleRelease(_ text: String) -> Bool {
+            text.range(of: #"(?:^|[^a-z0-9])(?:android|apk|aab|windows|linux|macos|darwin|desktop)(?=$|[^a-z0-9])"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        
+        func foreignPhoneRelease(_ tag: String, repo: String, title: String = "") -> Bool {
+            if repo.lowercased() == "hubzzzgr/sidestore-tvos" { return false }
+            let hint = AppPlatform.hint(tag) ?? AppPlatform.hint(title)
+            if let hint { return hint != .iOS }
+            return nonAppleRelease(tag) || nonAppleRelease(title)
+        }
+        
+        func repositoryIPA(_ asset: Release.Asset, repo: String, platform: AppPlatform) -> Bool {
+            guard githubURL(asset.url), isProductionIPA(asset.name) else { return false }
+            // The SideStore-tvOS companion itself is an iPhone application.
+            if repo.lowercased() == "hubzzzgr/sidestore-tvos" { return platform == .iOS && isAppIPA(asset.name) }
+            // Explicit asset platform takes priority on releases shipping both platforms.
+            if let hint = AppPlatform.hint(asset.name) { return hint == platform }
+            guard !nonAppleRelease(asset.name) else { return false }
+            let segments = asset.url.path.split(separator: "/")
+            if segments.count >= 6, segments[2] == "releases", segments[3] == "download" {
+                let tag = segments.dropFirst(4).dropLast().joined(separator: "/")
+                if let hint = AppPlatform.hint(tag) { return hint == platform }
+                guard !nonAppleRelease(tag) else { return false }
+            }
+            return (AppPlatform.hint(repo) ?? .iOS) == platform
+        }''')
+        replace(r,'''(platform == .iOS || release.assets.contains { repositoryIPA($0, repo: repo, platform: platform) }) &&
+                        (repo != "biolend83/tubehaus" ||''','''(release.assets.contains { repositoryIPA($0, repo: repo, platform: platform) } ||
+                         (release.assets.isEmpty && platform == .iOS && !isOpenMinisRepository(repo) &&
+                          !foreignPhoneRelease(release.tag, repo: repo))) &&
+                        (repo != "biolend83/tubehaus" ||''')
+        replace(r,'''if platform == .tvOS { return ReleaseResult(warning: warning) }
+                if let feed, feed.channel == channel,''','''if platform == .tvOS || isOpenMinisRepository(repo) { return ReleaseResult(warning: warning) }
+                if let feed, feed.channel == channel, !foreignPhoneRelease(feed.tag, repo: repo),''')
+        replace(r,'''ReleaseChannel.stable.matches(tag, repo: repo),
+                      repo !=''','''ReleaseChannel.stable.matches(tag, repo: repo), !foreignPhoneRelease(tag, repo: repo),
+                      repo !=''')
+        replace(r,'''        guard let decoded = releases.first(where: {
+                    guard !$0.draft, githubURL($0.url),
+                          channel.matches($0.tag, prerelease: $0.prerelease, title: $0.name ?? "", repo: repo) else { return false }
+                    if repo != "biolend83/tubehaus" && platform == .iOS { return true }
+                    // An Apple TV record only sees releases with a relevant TV IPA,
+                    // never the latest iPhone/desktop release from the same repository.
+                    return (repo != "biolend83/tubehaus" || tubeHausAppReleaseTag($0.tag)) &&
+                        $0.assets.contains { repositoryIPA($0, repo: repo, platform: platform) }
+                }) else { throw WatchError.missing }
+                let assets = decoded.assets.filter { repositoryIPA($0, repo: repo, platform: platform) }
+                let baseVersion = repo == "faroukbmiled/ryukgram" ? ryukGramBase(decoded) : nil''','''        let matching = releases.filter {
+                    !$0.draft && githubURL($0.url) &&
+                        channel.matches($0.tag, prerelease: $0.prerelease, title: $0.name ?? "", repo: repo) &&
+                        (repo != "biolend83/tubehaus" || tubeHausAppReleaseTag($0.tag))
+                }
+                // Prefer a release carrying an actual IPA for the selected platform.
+                // Preserve intentional tag-only iPhone trackers, but never treat an
+                // explicitly Android/desktop/tvOS release or an APK-only release as iOS.
+                let packaged = matching.first { release in
+                    release.assets.contains { repositoryIPA($0, repo: repo, platform: platform) }
+                }
+                let tagOnly = platform == .iOS && !isOpenMinisRepository(repo) && repo != "biolend83/tubehaus" ?
+                    matching.first { release in
+                        !foreignPhoneRelease(release.tag, repo: repo, title: release.name ?? "") &&
+                            !release.assets.contains {
+                                let name = $0.name.lowercased()
+                                return isProductionIPA(name) || name.hasSuffix(".apk") || name.hasSuffix(".aab")
+                            }
+                    } : nil
+                guard let decoded = packaged ?? tagOnly else { throw WatchError.missing }
+                let assets = decoded.assets.filter { repositoryIPA($0, repo: repo, platform: platform) }
+                let minis = minisReleaseVersion(decoded.tag, repo: repo)
+                let baseVersion = repo == "faroukbmiled/ryukgram" ? ryukGramBase(decoded) : minis?.version''')
+        replace(r,'''channel: channel, baseVersion: baseVersion, rolling: rolling)''','''channel: channel, build: minis?.build, baseVersion: baseVersion, rolling: rolling)''')
+        replace(r,'''if let tag = releaseTag(url, repo: repo), channel.matches(tag, title: title, repo: repo),
+                           repo !=''','''if let tag = releaseTag(url, repo: repo), channel.matches(tag, title: title, repo: repo),
+                           !foreignPhoneRelease(tag, repo: repo, title: title),
+                           repo !=''')
+        c='ios/Sources/Core.swift'
+        replace(c,'''    var release: Release? { feed ?? latest }''','''    var release: Release? {
+                if kind == .github && isOpenMinisRepository(repo) {
+                    return [feed, latest].compactMap { $0 }.first { release in
+                        release.assets.contains { repositoryIPA($0, repo: repo, platform: appPlatform) }
+                    }
+                }
+                return feed ?? latest
+            }''')
+        replace(c,'''        if isCombinedLiveContainer {
+                    return release.assets.first { $0.name.lowercased() == "livecontainer+sidestore.ipa" }''','''        if isOpenMinisRepository(repo) {
+                    let candidates = release.assets.filter { repositoryIPA($0, repo: repo, platform: .iOS) }
+                    if let name = preferredIPAName {
+                        if let exact = candidates.first(where: { $0.name == name }) { return exact }
+                        guard let variant = minisAssetVariant(name) else { return nil }
+                        let matches = candidates.filter { minisAssetVariant($0.name) == variant }
+                        return matches.count == 1 ? matches.first : nil
+                    }
+                    let matches = candidates.filter { minisAssetVariant($0.name) == "basic-jit" }
+                    return matches.count == 1 ? matches.first : nil
+                }
+                if isCombinedLiveContainer {
+                    return release.assets.first { $0.name.lowercased() == "livecontainer+sidestore.ipa" }''')
+        replace(c,'''?? iTorrentReleaseVersion(release.tag, repo: repo) ?? VersionParts''','''?? iTorrentReleaseVersion(release.tag, repo: repo) ?? minisReleaseVersion(release.tag, repo: repo) ?? VersionParts''')
+        replace(c,'''        if let parts = VersionParts(installed) {
+                    installed = parts.version''','''        if let parts = minisReleaseVersion(installed, repo: repo) ?? VersionParts(installed) {
+                    installed = parts.version''')
+        replace(c,'''        return VersionParts(tag)?.version ?? tag
+            }
+        
+            enum CodingKeys''','''        let repo = url.pathComponents.dropFirst().prefix(2).joined(separator: "/")
+                return minisReleaseVersion(tag, repo: repo)?.version ?? VersionParts(tag)?.version ?? tag
+            }
+        
+            enum CodingKeys''')
+        replace(c,'''func sideTVStoreReleaseVersion''',r'''func isOpenMinisRepository(_ repo: String) -> Bool {
+            repo.lowercased() == "openminis/openminis"
+        }
+        
+        func minisReleaseVersion(_ tag: String, repo: String) -> VersionParts? {
+            guard isOpenMinisRepository(repo),
+                  let regex = try? NSRegularExpression(pattern: #"^(?:ios-)?v?(\d+(?:\.\d+)+)-(?:beta-)?build(\d+)$"#, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+                  let version = Range(match.range(at: 1), in: tag),
+                  let build = Range(match.range(at: 2), in: tag) else { return nil }
+            return VersionParts("\(tag[version]) (\(tag[build]))")
+        }
+        
+        func minisAssetVariant(_ name: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: #"^Minis-\d+(?:\.\d+)+-\d+-(basic-jit|group-jit|full-jit|trollstore-jit|trollstore-autojit-A11-or-older-ONLY)\.ipa$"#, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+                  let variant = Range(match.range(at: 1), in: name) else { return nil }
+            return String(name[variant]).lowercased()
+        }
+        
+        func sideTVStoreReleaseVersion''')
+        w='ios/Sources/WatchView.swift'
+        replace(w,'("Minis", "", ""),','("Minis", "", "https://github.com/OpenMinis/OpenMinis"),')
+        replace(w,'private let featuredNames = ["KeyReach", "Andarium", "TubeHaus"]','private let featuredNames = ["KeyReach", "Andarium", "TubeHaus", "Minis"]')
+        replace(w,'private let addFeaturedNames = ["KeyReach", "SideStore", "SideTVstore", "LiveContainer", "Feather", "Stremio", "Andarium", "TubeHaus", "AltLoad", "WireGuard"]','private let addFeaturedNames = ["KeyReach", "SideStore", "SideTVstore", "LiveContainer", "Feather", "Stremio", "Andarium", "TubeHaus", "AltLoad", "WireGuard", "Minis"]')
+        replace(w,'let url = publicURL(address) ?? (name == "Minis" ? publicURL("https://openminis.app/") : nil)','let url = publicURL(address)')
+        replace(w,'if let id = store.add(repo, installed: installed, channel: .stable, name: draft.name) {','let channel: ReleaseChannel = isOpenMinisRepository(repo) ? .beta : .stable\n                if let id = store.add(repo, installed: installed, channel: channel, name: draft.name) {')
+        replace('ios/Sources/PublisherShowcases.json','"name": "Minis",\n    "bundle": "",\n    "source": "https://openminis.app/",','"name": "Minis",\n    "bundle": "",\n    "source": "https://github.com/OpenMinis/OpenMinis",')
+        replace('ios/Sources/IPAWatchApp.swift','guard !apps.contains(where: { $0.repo == repo && $0.appPlatform == selected })','guard !apps.contains(where: { $0.repo.lowercased() == repo.lowercased() && $0.appPlatform == selected })')
+        p=root/'ios/Tests/MixedPlatformReleaseTests.swift'
+        assert not p.exists()
+        p.write_text(r'''import Foundation
+        import XCTest
+        @testable import IPAWatch
+        
+        final class MixedPlatformReleaseTests: XCTestCase {
+            @MainActor
+            private func client() -> ReleaseClient {
+                let config = URLSessionConfiguration.ephemeral
+                config.protocolClasses = [MixedPlatformFixture.self]
+                return ReleaseClient(session: URLSession(configuration: config))
+            }
+        
+            @MainActor
+            func testMinisBetaSkipsAndroidAndPreservesVariant() async throws {
+                let stale = Release(tag: "0-beta-build51",
+                                    url: URL(string: "https://github.com/OpenMinis/OpenMinis/releases/tag/0-beta-build51")!,
+                                    assets: [], checked: Date(), etag: "old", channel: .beta)
+                var app = TrackedApp(repo: "OpenMinis/OpenMinis", installed: "1.17 (30)", latest: stale, channel: .beta)
+                XCTAssertNil(app.release)
+                let result = await client().check(app.repo, cached: stale, feed: nil, channel: .beta)
+                let release = try XCTUnwrap(result.release)
+                XCTAssertEqual(release.tag, "ios-v1.17-beta-build30")
+                XCTAssertEqual(release.versionLabel, "1.17")
+                XCTAssertEqual(release.build, "30")
+                XCTAssertEqual(release.assets.count, 5)
+                XCTAssertEqual(app.selectedPackage(release)?.name, "Minis-1.17-30-basic-jit.ipa")
+                app.preferredIPAName = "Minis-1.17-16-full-jit.ipa"
+                XCTAssertEqual(app.selectedPackage(release)?.name, "Minis-1.17-30-full-jit.ipa")
+                app.preferredIPAName = "unknown.ipa"
+                XCTAssertNil(app.selectedPackage(release))
+                XCTAssertEqual(app.releaseVersions(release).base?.version, "1.17")
+                XCTAssertEqual(app.releaseVersions(release).base?.build, "30")
+                XCTAssertNil(release.verifiedPackage)
+            }
+        
+            @MainActor
+            func testMinisMissingStableDoesNotPickAndroidOrBeta() async {
+                let result = await client().check("openminis/openminis", cached: nil, feed: nil, channel: .stable)
+                XCTAssertNil(result.release)
+                XCTAssertNil(result.feed)
+                XCTAssertEqual(result.warning, .missing)
+                XCTAssertTrue(ReleaseChannel.stable.matches("ios-v1.18-build31", prerelease: false, repo: "openminis/openminis"))
+            }
+        
+            @MainActor
+            func testAssetPlatformTakesPrecedenceAndTagOnlyTrackersStillWork() async throws {
+                let mixed = client()
+                let phone = await mixed.check("fixture/mixed", cached: nil, feed: nil, channel: .stable)
+                let phoneRelease = try XCTUnwrap(phone.release)
+                XCTAssertEqual(phoneRelease.tag, "2.0")
+                XCTAssertEqual(phoneRelease.assets.map(\.name), ["App-ios.ipa"])
+                let tv = await mixed.check("fixture/mixed", cached: nil, feed: nil, channel: .stable, platform: .tvOS)
+                XCTAssertEqual(tv.release?.tag, "tvos-v3.0")
+                XCTAssertEqual(tv.release?.assets.map(\.name), ["App.ipa"])
+                let generic = await mixed.check("fixture/tag-only", cached: nil, feed: nil, channel: .stable)
+                XCTAssertEqual(generic.release?.tag, "v1.0")
+                XCTAssertTrue(generic.release?.assets.isEmpty == true)
+            }
+        }
+        
+        private final class MixedPlatformFixture: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                guard let url = request.url, url.host == "api.github.com" else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable)); return
+                }
+                let repo = url.pathComponents.dropFirst(2).prefix(2).joined(separator: "/")
+                func release(_ tag: String, _ title: String, _ beta: Bool, _ names: [String]) -> [String: Any] {
+                    let base = "https://github.com/\(repo)/releases"
+                    return ["tag_name": tag, "html_url": "\(base)/tag/\(tag)", "name": title,
+                            "draft": false, "prerelease": beta, "assets": names.map { ["name": $0, "browser_download_url": "\(base)/download/\(tag)/\($0)"] }]
+                }
+                let entries: [[String: Any]]
+                switch repo {
+                case "openminis/openminis":
+                    // Public release metadata, no downloaded or embedded package binaries.
+                    entries = [
+                        release("0-beta-build51", "Android 1.17-beta.2 (build 51)", true, ["MinisApp-1.17-beta.2-build51-arm64-v8a.apk"]),
+                        release("1.16", "Android 1.16", false, ["MinisApp-1.16-arm64-v8a.apk"]),
+                        release("ios-v1.17-beta-build30", "iOS 1.17 beta (build 30)", true,
+                                ["Minis-1.17-30-basic-jit.ipa", "Minis-1.17-30-group-jit.ipa", "Minis-1.17-30-full-jit.ipa",
+                                 "Minis-1.17-30-trollstore-jit.ipa", "Minis-1.17-30-trollstore-autojit-A11-or-older-ONLY.ipa"]),
+                        release("ios-v1.17-beta-build16", "iOS 1.17 beta (build 16)", true, ["Minis-1.17-16-full-jit.ipa"])
+                    ]
+                case "fixture/mixed":
+                    entries = [release("tvos-v3.0", "Apple TV", false, ["App.ipa"]),
+                               release("v2.9", "Android", false, ["App.apk"]),
+                               release("2.0", "Multi-platform", false, ["App-ios.ipa", "App-tvos.ipa", "App.apk"])]
+                default: entries = [release("v1.0", "Release 1.0", false, [])]
+                }
+                let data = try! JSONSerialization.data(withJSONObject: entries)
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+        ''')
+        IPA_MOTION13_PATCH_1
+        echo '6a6bf47f8d6282e01b365cab14ea65615a64a11c7efb2073be03bed2445f23fd  '"$RUNNER_TEMP/minis-platform.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/minis-platform.py"
+        cat > "$RUNNER_TEMP/sign-visible.py" <<'IPA_MOTION13_PATCH_2'
+        #!/usr/bin/env python3
+        from pathlib import Path
+        import sys
+        root=Path(sys.argv[1]) if len(sys.argv)>1 else Path('.')
+        p=root/'ios/Sources/LocalSigning.swift'
+        s=p.read_text()
+        def edit(old,new):
+            global s
+            assert s.count(old)==1,(old[:120],s.count(old))
+            s=s.replace(old,new,1)
+        edit('''    private var signingForm: some View {
+                Form {
+                    identitySection
+                    packageSection
+                    appInfoSection
+                    actionSection
+                    setupSections
+                }
+        
+            }''','''    private var signingForm: some View {
+                ScrollViewReader { proxy in
+                    Form {
+                        identitySection
+                        packageSection
+                        appInfoSection
+                        actionSection
+                        setupSections
+                    }
+                    .onChange(of: signingMotion?.id) { _ in
+                        guard let motion = signingMotion else { return }
+                        // UI only: bring the replaced action into view.
+                        let slot = motion.exportOnly ? "ipa-watch-signing-export-slot" : "ipa-watch-signing-install-slot"
+                        Task { @MainActor in
+                            await Task.yield()
+                            guard signingMotion?.id == motion.id else { return }
+                            proxy.scrollTo(slot, anchor: .center)
+                        }
+                    }
+                }
+            }''')
+        edit('''    @ViewBuilder private var actionSection: some View {''','''    // Replaces the exact tapped action row, not a second row below it.
+            private func signingMotionActionCard(_ motion: IPAWatchSigningMotion) -> some View {
+                VStack(spacing: 8) {
+                    IPAWatchSigningMotionRail(motion: motion, localInput: motion.localInput, hasPackage: hasPackage)
+                        .accessibilityIdentifier("ipa-watch-signing-journey")
+                    HStack(spacing: 8) {
+                        if let phase {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text(phase).font(.footnote).foregroundStyle(.secondary)
+                        } else if let status {
+                            Text(status).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                        }
+                        Spacer(minLength: 4)
+                        if !inProgress && motion.outcome != .handingOff {
+                            Button("done") { signingMotion = nil }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("ipa-watch-signing-journey-dismiss")
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1) }
+                .accessibilityIdentifier("ipa-watch-signing-journey-action-card")
+            }
+        
+            @ViewBuilder private var actionSection: some View {''')
+        edit('''            Button {
+                        guard installTransport != .unavailable else {
+                            needsInstallSetup = true
+                            status = "local-paired-needs-setup"
+                            return
+                        }
+                        needsInstallSetup = false
+                        start()
+                    } label: {
+                        Label("local-sign-install", systemImage: "signature")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 30)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                    .accessibilityIdentifier("ipa-watch-local-sign-run")''','''            if let motion = signingMotion, !motion.exportOnly {
+                        signingMotionActionCard(motion)
+                            .id("ipa-watch-signing-install-slot")
+                    } else {
+                        Button {
+                            guard installTransport != .unavailable else {
+                                needsInstallSetup = true
+                                status = "local-paired-needs-setup"
+                                return
+                            }
+                            needsInstallSetup = false
+                            start()
+                        } label: {
+                            Label("local-sign-install", systemImage: "signature")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 30)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                        .accessibilityIdentifier("ipa-watch-local-sign-run")
+                        .id("ipa-watch-signing-install-slot")
+                    }''')
+        edit('''            if SigningInstallHandoff.configured != nil {
+                        Button("local-sign-install") { confirmDelivery = true }
+                            .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                            .accessibilityIdentifier("ipa-watch-local-sign-run")
+                    } else {''','''            if let motion = signingMotion, !motion.exportOnly {
+                        signingMotionActionCard(motion)
+                            .id("ipa-watch-signing-install-slot")
+                    } else if SigningInstallHandoff.configured != nil {
+                        Button("local-sign-install") { confirmDelivery = true }
+                            .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                            .accessibilityIdentifier("ipa-watch-local-sign-run")
+                            .id("ipa-watch-signing-install-slot")
+                    } else {''')
+        edit('''            if source == nil {
+                        Button("local-sign-export") { start(exportOnly: true) }
+                            .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                            .accessibilityIdentifier("ipa-watch-local-sign-export")
+                    }
+                    IPAWatchSigningMotionRail(motion: signingMotion, localInput: source == nil, hasPackage: hasPackage)
+                        .padding(.vertical, 8)
+                        .accessibilityIdentifier("ipa-watch-signing-journey")''','''            if source == nil {
+                        if let motion = signingMotion, motion.exportOnly {
+                            signingMotionActionCard(motion)
+                                .id("ipa-watch-signing-export-slot")
+                        } else {
+                            Button("local-sign-export") { start(exportOnly: true) }
+                                .disabled(!hasPackage || !hasSigningIdentity || !hasPermission || inProgress)
+                                .accessibilityIdentifier("ipa-watch-local-sign-export")
+                                .id("ipa-watch-signing-export-slot")
+                        }
+                    }''')
+        a=s.index('    private func start(exportOnly: Bool = false) {')
+        old=p.read_text()
+        old_a=old.index('    private func start(exportOnly: Bool = false) {')
+        assert s[a:]==old[old_a:], 'Signing workflow or rail model changed'
+        assert s.count('IPAWatchSigningMotionRail(motion:')==1
+        assert s.count('accessibilityIdentifier("ipa-watch-signing-journey")')==1
+        assert 'if let phase { ProgressView(phase) }' in s
+        assert 'if let status { Text(status).accessibilityIdentifier("ipa-watch-local-sign-status") }' in s
+        if '--dry-run' not in sys.argv: p.write_text(s)
+        print('Beta13 exact action-row replacement anchors and unchanged signing pipeline verified')
+        IPA_MOTION13_PATCH_2
+        echo '88f0b6473c77f54d31006714175026d6ea24589827d64eb2e11489ca8ca20204  '"$RUNNER_TEMP/sign-visible.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/sign-visible.py"
+        cat > "$RUNNER_TEMP/check-summary.py" <<'IPA_MOTION13_PATCH_3'
+        from pathlib import Path
+        root=Path('ios/Sources')
+        p=root/'IPAWatchApp.swift'
+        s=p.read_text()
+        def edit(a,b):
+         global s
+         assert s.count(a)==1,(a[:150],s.count(a))
+         s=s.replace(a,b,1)
+        edit('    struct CheckProgress {','''    struct CheckCatalogFailure: Equatable, Identifiable {
+                let url: URL
+                let reason: String
+                var id: URL { url }
+            }
+        
+            enum CheckSummaryOutcome: Equatable {
+                case successful
+                case failed(String)
+                case informational(String)
+                var failureReason: String? {
+                    if case .failed(let reason) = self { return reason }
+                    return nil
+                }
+                var informationReason: String? {
+                    if case .informational(let reason) = self { return reason }
+                    return nil
+                }
+            }
+        
+            struct CheckProgress {''')
+        edit('        var catalogsFailed = 0\n        var overallCompleted:', '''        var catalogsFailed = 0
+                var catalogFailures: [CheckCatalogFailure] = []
+                var appErrorReasons: [String: String] = [:]
+                var overallCompleted:''')
+        edit('        var failedCatalogURLs: [URL]? = nil','''        var failedCatalogURLs: [URL]? = nil
+                // Optional metadata only; old persisted check sessions retain URLs.
+                var catalogFailureReasons: [String: String]? = nil
+                var appErrorReasons: [String: String]? = nil''')
+        edit('                          catalogsFailed: failedCatalogURLs?.count ?? 0)','''                          catalogsFailed: failedCatalogURLs?.count ?? 0,
+                                  catalogFailures: (failedCatalogURLs ?? []).map { url in
+                                      CheckCatalogFailure(url: url, reason: catalogFailureReasons?[url.absoluteString] ?? "check-source-failure-unknown")
+                                  }, appErrorReasons: appErrorReasons ?? [:])''')
+        edit("    // Only inspect packages advertised by the app's existing sources.", '''    // Partition completed checks independently from the active radar.
+            func checkSummaryOutcome(_ app: TrackedApp) -> CheckSummaryOutcome {
+                func review(_ reason: String) -> CheckSummaryOutcome {
+                    if let key = app.ipaReviewKey(reason), key == app.ignoredIPAReview {
+                        return .informational("check-review-ignored")
+                    }
+                    if reason == "app-store-reference" { return .informational(reason) }
+                    return .failed(reason)
+                }
+                if let reason = errors[app.id] ?? checkProgress?.appErrorReasons[app.id] { return review(reason) }
+                guard let release = app.release else { return .failed("unchecked-card") }
+                if app.kind == .github, release.rolling == nil, release.verifiedPackage == nil {
+                    return review("ipa-package-unverified")
+                }
+                if app.isAppStoreSource && !app.comparesOfficialVersion { return .informational("app-store-reference") }
+                if !app.isInstalled && app.installedVersionLabel.isEmpty {
+                    return .informational("check-tracked-no-installed-version")
+                }
+                if let reason = checkReviewReason(app) { return review(reason) }
+                return .successful
+            }
+        
+            // Only inspect packages advertised by the app's existing sources.''')
+        edit('''    func check(_ id: String, refresh: Bool = false) async {
+                _ = await check(id, refresh: refresh, catalogBatch: nil, packageBatch: nil)
+            }''','''    func check(_ id: String, refresh: Bool = false) async {
+                let finished = await check(id, refresh: refresh, catalogBatch: nil, packageBatch: nil)
+                // Persist the latest result for a completed single-app recheck.
+                if finished, var session = checkSession, session.isComplete, session.checkedIDs.contains(id) {
+                    var reasons = session.appErrorReasons ?? [:]
+                    reasons[id] = errors[id]
+                    session.appErrorReasons = reasons
+                    persist(session)
+                }
+            }''')
+        edit('''        if !session.checkedIDs.contains(id) { session.checkedIDs.append(id) }
+                persist(session)''','''        if !session.checkedIDs.contains(id) { session.checkedIDs.append(id) }
+                var reasons = session.appErrorReasons ?? [:]
+                reasons[id] = errors[id]
+                session.appErrorReasons = reasons
+                persist(session)''')
+        a=s.index('    private func refreshQueuedCatalog(_ url: URL, batch: CheckCatalogBatch) async {')
+        b=s.index('    private func finishQueuedCheck(_ id: String)',a)
+        old=s[a:b]
+        assert 'var failed = false' in old and 'if failed { session.failedCatalogURLs' in old
+        new=old.replace('var failed = false','var failureReason: String?').replace('if entries.isEmpty { failed = true }','if entries.isEmpty { failureReason = "check-source-empty" }').replace('''            } catch {
+                        guard !Task.isCancelled else { return }
+                        failed = true
+                    }''','''            } catch {
+                        guard !Task.isCancelled else { return }
+                        switch error as? ImportError {
+                        case .sourceTooLarge?: failureReason = "check-source-over-limit"
+                        case .sourceFormat?: failureReason = "source-invalid-format"
+                        default: failureReason = "source-unavailable"
+                        }
+                    }''').replace('''        if failed { session.failedCatalogURLs = (session.failedCatalogURLs ?? []) + [url] }''','''        if let failureReason {
+                    session.failedCatalogURLs = (session.failedCatalogURLs ?? []) + [url]
+                    var reasons = session.catalogFailureReasons ?? [:]
+                    reasons[url.absoluteString] = failureReason
+                    session.catalogFailureReasons = reasons
+                }''')
+        assert 'failed = true' not in new and 'if failed' not in new
+        s=s[:a]+new+s[b:]
+        edit('''            session.checkedIDs.append(id)
+                } else if !session.skippedIDs.contains(id) {''','''            session.checkedIDs.append(id)
+                    var reasons = session.appErrorReasons ?? [:]
+                    reasons[id] = errors[id]
+                    session.appErrorReasons = reasons
+                } else if !session.skippedIDs.contains(id) {''')
+        p.write_text(s)
+        p=root/'WatchView.swift'
+        s=p.read_text()
+        edit('''                let checked = progress.checkedIDs.compactMap { id in store.apps.first { $0.id == id } }
+                        let failed = checked.filter { store.checkReviewReason($0) != nil }
+                        let successful = checked.filter {
+                            app in store.errors[app.id] == nil && store.checkReviewReason(app) == nil && app.release != nil
+                        }''','''                let wanted = Set(progress.checkedIDs)
+                        let known = store.apps.reduce(into: [String: TrackedApp]()) { result, app in
+                            if wanted.contains(app.id) { result[app.id] = app }
+                        }
+                        let checked = progress.checkedIDs.compactMap { known[$0] }
+                        let missing = progress.checkedIDs.filter { known[$0] == nil }
+                        let outcomes = checked.reduce(into: [String: WatchStore.CheckSummaryOutcome]()) { result, app in
+                            result[app.id] = store.checkSummaryOutcome(app)
+                        }
+                        let failed = checked.filter { outcomes[$0.id]?.failureReason != nil }
+                        let informational = checked.filter { outcomes[$0.id]?.informationReason != nil }
+                        let successful = checked.filter { outcomes[$0.id] == .successful }''')
+        edit(r'''                let upToDate = successful.filter(isUpToDate).count
+                        let buildUnverified = successful.filter { app in
+                            app.isInstalled && app.release.map { app.comparison(with: $0) == .buildUnverified } == true
+                        }.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+                        Text("Up to date: \(upToDate)")
+                            .accessibilityIdentifier("ipa-watch-check-up-to-date")
+                        if !buildUnverified.isEmpty {
+                            unverifiedBuildDisclosure(buildUnverified)
+                        }''',r'''                let upToDate = successful.filter(isUpToDate).count
+                        Text("Up to date: \(upToDate)")
+                            .accessibilityIdentifier("ipa-watch-check-up-to-date")''')
+        edit('''                        ForEach(failed) { app in checkFailureRow(app, reason: store.checkReviewReason(app)) }
+                            }
+                            .accessibilityIdentifier("ipa-watch-check-errors")
+                        }
+                        if !skipped.isEmpty {''',r'''                        ForEach(failed) { app in checkFailureRow(app, reason: outcomes[app.id]?.failureReason) }
+                            }
+                            .accessibilityIdentifier("ipa-watch-check-errors")
+                        }
+                        if !informational.isEmpty || !missing.isEmpty {
+                            DisclosureGroup {
+                                ForEach(informational) { app in
+                                    checkInformationRow(name: app.displayName, reason: outcomes[app.id]?.informationReason ?? "comparison-unavailable")
+                                }
+                                ForEach(missing, id: \.self) { id in
+                                    checkInformationRow(name: id, reason: "check-app-no-longer-tracked")
+                                }
+                            } label: {
+                                Text(verbatim: String(format: WatchLanguage.text("check-informational-count"), informational.count + missing.count))
+                            }
+                            .accessibilityIdentifier("ipa-watch-check-information")
+                        }
+                        if !skipped.isEmpty {''')
+        edit('''                                  progress.catalogsCompleted - progress.catalogsFailed, progress.catalogTotal))
+                        .font(.caption).foregroundStyle(.secondary)
+                }''','''                                  progress.catalogsCompleted - progress.catalogsFailed, progress.catalogTotal))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("ipa-watch-check-source-summary")
+                    ForEach(progress.catalogFailures) { failure in checkCatalogFailureRow(failure) }
+                }''')
+        edit('    private func checkFailureRow(_ app: TrackedApp, reason: String? = nil) -> some View {','''    private func checkInformationRow(name: String, reason: String) -> some View {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: name).font(.subheadline.weight(.medium))
+                    Text(verbatim: WatchLanguage.text(reason)).font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+        
+            private func checkCatalogFailureRow(_ failure: WatchStore.CheckCatalogFailure) -> some View {
+                let name = store.apps.first(where: { $0.catalogGroup != nil && $0.sourceURL == failure.url })?.catalogTitle
+                    ?? failure.url.host ?? failure.url.absoluteString
+                return VStack(alignment: .leading, spacing: 4) {
+                    Label { Text(verbatim: name) } icon: { Image(systemName: "exclamationmark.circle") }
+                        .font(.subheadline.weight(.medium))
+                    Text(verbatim: WatchLanguage.text(failure.reason))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: failure.url.absoluteString)
+                        .font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                .padding(.vertical, 4)
+                .accessibilityIdentifier("ipa-watch-check-source-failure-" + failure.url.absoluteString)
+            }
+        
+            private func checkFailureRow(_ app: TrackedApp, reason: String? = nil) -> some View {''')
+        edit('''            let status = app.isAppStoreSource && !app.comparesOfficialVersion ? "app-store-reference" : app.comparison(with: release).rawValue
+                    return installed + Text(LocalizedStringKey(status))''','''            let comparison = app.comparison(with: release)
+                    if comparison == .buildUnverified {
+                        return installed + Text(verbatim: WatchLanguage.text("check-version-matches"))
+                    }
+                    let status = app.isAppStoreSource && !app.comparesOfficialVersion ? "app-store-reference" : comparison.rawValue
+                    return installed + Text(LocalizedStringKey(status))''')
+        p.write_text(s)
+        labels={
+         'check-source-empty':('The source returned no compatible entries. Existing apps were kept.','المصدر ما رجّع أي تطبيقات متوافقة. التطبيقات المحفوظة باقية.'),
+         'check-source-over-limit':('Source exceeds the supported catalog size. Existing apps were kept.','حجم المصدر أكبر من الحد المدعوم. التطبيقات المحفوظة باقية.'),
+         'check-source-failure-unknown':('The previous check failed; the reason was not recorded.','فشل الفحص السابق ولم يتم حفظ السبب.'),
+         'check-review-ignored':('Review intentionally ignored.','تم تجاهل المراجعة باختيارك.'),
+         'check-tracked-no-installed-version':('Tracked for reference; no installed version to compare.','تتابع التطبيق بدون إصدار مثبت للمقارنة.'),
+         'check-app-no-longer-tracked':('App no longer in My Apps.','التطبيق غير موجود الآن في تطبيقاتي.'),
+         'check-informational-count':('%lld informational checks','ملاحظات للفحص: %lld'),
+         'check-version-matches':('Version matches','الإصدار مطابق'),
+        }
+        for lang,index in [('en',0),('ar',1)]:
+         p=root/(lang+'.lproj')/'Localizable.strings'
+         t=p.read_text()
+         for k,v in labels.items():
+          assert '"'+k+'"' not in t
+          t+='\n"'+k+'" = "'+v[index]+'";'
+         p.write_text(t+'\n')
+        p=Path('ios/Tests/CheckResumeTests.swift')
+        s=p.read_text()
+        edit('''        XCTAssertEqual(store.checkProgress?.catalogsFailed, 1)
+            }
+        
+            @MainActor
+            func testCatalogUsesIdleSlotBeforeSlowAppEnds''','''        XCTAssertEqual(store.checkProgress?.catalogsFailed, 1)
+                XCTAssertEqual(store.checkProgress?.catalogFailures.first?.url, bad)
+                XCTAssertEqual(store.checkProgress?.catalogFailures.first?.reason, "source-unavailable")
+                let reopened = makeStore(defaults)
+                XCTAssertEqual(reopened.checkProgress?.catalogFailures.first?.url, bad)
+                XCTAssertEqual(reopened.checkProgress?.catalogFailures.first?.reason, "source-unavailable")
+            }
+        
+            @MainActor
+            func testCatalogFailureReasonsAndLegacyFallback() async throws {
+                let defaults = try makeDefaults()
+                let empty = try XCTUnwrap(URL(string: "https://example.com/empty.json"))
+                let malformed = try XCTUnwrap(URL(string: "https://example.com/malformed.json"))
+                let entries = [catalogEntry("Empty", version: "1", url: empty), catalogEntry("Malformed", version: "1", url: malformed)]
+                defaults.set(try JSONEncoder().encode(entries), forKey: "ipa-watch-v1")
+                defaults.set(false, forKey: "ipa-watch-periodic")
+                let store = WatchStore(defaults: defaults, notificationDelivery: QuietNotifications(), catalogLoader: { url, _ in
+                    if url == empty { return [] }
+                    throw ImportError.sourceFormat
+                })
+                let completed = await store.checkAll()
+                XCTAssertTrue(completed)
+                let failures = try XCTUnwrap(store.checkProgress?.catalogFailures)
+                XCTAssertEqual(failures.first(where: { $0.url == empty })?.reason, "check-source-empty")
+                XCTAssertEqual(failures.first(where: { $0.url == malformed })?.reason, "source-invalid-format")
+                let legacy = WatchStore.CheckSession(orderedIDs: [], catalogURLs: [empty], completedCatalogURLs: [empty], failedCatalogURLs: [empty])
+                let decoded = try JSONDecoder().decode(WatchStore.CheckSession.self, from: JSONEncoder().encode(legacy))
+                XCTAssertEqual(decoded.progress.catalogFailures.first?.reason, "check-source-failure-unknown")
+                XCTAssertEqual(decoded.progress.catalogFailures.first?.url, empty)
+            }
+        
+            @MainActor
+            func testSummaryPartitionsPersistedFailuresIgnoredReviewAndMatchingVersion() throws {
+                let defaults = try makeDefaults()
+                var records = makeApps(3)
+                let url = try XCTUnwrap(URL(string: "https://example.com/App.ipa"))
+                let asset = Release.Asset(name: "App.ipa", url: url)
+                var current = Release(tag: "1.0", url: url, assets: [asset])
+                current.verifiedPackage = VerifiedPackage(bundleID: "com.example.app", version: "1.0", build: "9", assetURL: url)
+                records[0].latest = current
+                records[1].latest = Release(tag: "1.0", url: url, assets: [asset])
+                records[1].ignoredIPAReview = records[1].ipaReviewKey("ipa-package-unverified")
+                XCTAssertNotNil(records[1].ignoredIPAReview)
+                let ids = records.map { $0.id }
+                defaults.set(try JSONEncoder().encode(records), forKey: "ipa-watch-v1")
+                let session = WatchStore.CheckSession(orderedIDs: ids, completedIDs: ids, checkedIDs: ids,
+                    appErrorReasons: [ids[1]: "ipa-package-unverified", ids[2]: "source-unavailable"])
+                defaults.set(try JSONEncoder().encode(session), forKey: "ipa-watch-check-session")
+                let store = makeStore(defaults)
+                XCTAssertEqual(store.checkSummaryOutcome(store.apps[0]), .successful)
+                XCTAssertEqual(store.checkSummaryOutcome(store.apps[1]), .informational("check-review-ignored"))
+                XCTAssertEqual(store.checkSummaryOutcome(store.apps[2]), .failed("source-unavailable"))
+            }
+        
+            @MainActor
+            func testCatalogUsesIdleSlotBeforeSlowAppEnds''')
+        p.write_text(s)
+        p=Path('ios/UITests/IPAWatchUITests.swift');s=p.read_text()
+        a=s.index('        let disclosure = app.buttons["ipa-watch-check-build-unverified"]',s.index('    func testUnverifiedBuildsListNamesAndOpensDetails()'))
+        b=s.index('\n    }',a)
+        s=s[:a]+'''        XCTAssertFalse(app.buttons["ipa-watch-check-build-unverified"].exists)
+                let first = app.buttons["ipa-watch-showcase-tracked-ipa-watch-fixture/resume-1"]
+                reveal(first, in: app)
+                XCTAssertTrue(first.exists)'''+s[b:]
+        p.write_text(s)
+        print('Check All summary partition and persisted failure reasons patched')
+        IPA_MOTION13_PATCH_3
+        echo '0b5a7655438f6359a7b9ee3d6bc2f5d0808e52704283b6160bd71c89162d7f95  '"$RUNNER_TEMP/check-summary.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/check-summary.py"
+        cat > "$RUNNER_TEMP/thumbnails.py" <<'IPA_MOTION13_PATCH_4'
+        #!/usr/bin/env python3
+        from pathlib import Path
+        import sys
+        root = Path(sys.argv[1]) if len(sys.argv)>1 else Path('.')
+        dry = '--dry-run' in sys.argv
+        actions = root/'ios/Sources/WatchLiquidActions.swift'
+        watch = root/'ios/Sources/WatchView.swift'
+        def edit(body,old,new):
+            assert body.count(old)==1,(old[:140],body.count(old))
+            return body.replace(old,new,1)
+        s=actions.read_text()
+        s=edit(s,'''    var selected = false
+            let action: () -> Void''','''    var selected = false
+            var preview: AnyView? = nil
+            let action: () -> Void''')
+        s=edit(s,'''    // Uses the real existing theme choices; the selected live background is the preview.''','''    // Every theme tile previews its own static artwork, without starting playback.''')
+        s=edit(s,'''                            VStack(spacing: 7) {
+                                        Image(systemName: choice.icon)
+                                            .font(.title2.weight(.semibold))
+                                            .accessibilityHidden(true)
+                                        choice.title
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                    .foregroundStyle(.primary)
+                                    .padding(7)
+                                    .frame(width: 102, height: 78)
+                                    .background(Color.primary.opacity(choice.selected ? 0.13 : 0.045), in: RoundedRectangle(cornerRadius: 14))
+                                    .overlay {''','''                            galleryTile(choice)
+                                    .frame(width: 102, height: 78)
+                                    .background(Color.primary.opacity(choice.selected ? 0.13 : 0.045), in: RoundedRectangle(cornerRadius: 14))
+                                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                                    .overlay {''')
+        anchor='''    private var trigger: some View {
+                Button {
+                    setExpanded(!expanded)
+                } label: {
+                    HStack(spacing: 9) {'''
+        s=edit(s,anchor,'''    @ViewBuilder private func galleryTile(_ choice: WatchLiquidChoice) -> some View {
+                if let preview = choice.preview {
+                    ZStack(alignment: .bottom) {
+                        preview
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .accessibilityHidden(true)
+                        choice.title
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 3)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.72))
+                    }
+                } else {
+                    VStack(spacing: 7) {
+                        Image(systemName: choice.icon)
+                            .font(.title2.weight(.semibold))
+                            .accessibilityHidden(true)
+                        choice.title.font(.caption.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(7)
+                }
+            }
+        
+        '''+anchor)
+        w=watch.read_text()
+        w=edit(w,'''    static func save(_ bytes: Data) throws {''',r'''    // Read the private stored photo directly at thumbnail resolution; gallery
+            // previews do not depend on the full-size glass theme being selected.
+            static func loadGalleryThumbnail() -> CGImage? {
+                guard let url = try? location(),
+                      let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+                      values.isRegularFile == true, values.isSymbolicLink != true,
+                      let bytes = values.fileSize, bytes > 0, bytes <= 12 * 1024 * 1024
+                else { return nil }
+                let modified = values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
+                return WatchThemeThumbnailCache.image(at: url, key: "glass-\(modified)-\(bytes)")
+            }
+        
+            static func save(_ bytes: Data) throws {''')
+        marker='''private struct IPAWatchSystemSearch: ViewModifier {'''
+        w=edit(w,marker,r'''// Thumbnail-only cache. Decoding is serialized and performed off the main
+        // actor by gallery tile tasks, once per verified frame / photo revision.
+        private enum WatchThemeThumbnailCache {
+            private static let lock = NSLock()
+            private static let images: NSCache<NSString, CGImage> = {
+                let cache = NSCache<NSString, CGImage>()
+                cache.countLimit = 8
+                cache.totalCostLimit = 6 * 1024 * 1024
+                return cache
+            }()
+        
+            static func image(at url: URL, key: String) -> CGImage? {
+                lock.lock()
+                defer { lock.unlock() }
+                let cacheKey = key as NSString
+                if let cached = images.object(forKey: cacheKey) { return cached }
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, [
+                        kCGImageSourceShouldCache: false
+                      ] as CFDictionary),
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 640,
+                        kCGImageSourceShouldCacheImmediately: true
+                      ] as CFDictionary)
+                else { return nil }
+                images.setObject(image, forKey: cacheKey, cost: image.bytesPerRow * image.height)
+                return image
+            }
+        
+            static func original(_ pack: OriginalTendiePack, ready: Bool) -> CGImage? {
+                guard ready, OriginalTendieDisk.installed(pack),
+                      let folder = try? OriginalTendieDisk.folder(pack)
+                else { return nil }
+                return image(at: folder.appendingPathComponent("0.jpg"), key: "original-" + pack.sha256)
+            }
+        }
+        
+        private enum WatchGalleryPhotoSource: Equatable, Sendable {
+            case original(OriginalTendiePack, ready: Bool)
+            case glass(ObjectIdentifier?)
+        }
+        
+        private struct WatchGalleryPhotoPreview: View {
+            let source: WatchGalleryPhotoSource
+            var light = false
+            var symbol = "photo"
+            @State private var image: UIImage?
+            @State private var requested: WatchGalleryPhotoSource?
+        
+            var body: some View {
+                GeometryReader { proxy in
+                    switch source {
+                    case .glass:
+                        WatchGlassViewportArtwork(photo: image, viewport: proxy.size,
+                            base: light ? Color(red: 0.83, green: 0.89, blue: 0.91) : Color(red: 0.035, green: 0.047, blue: 0.063),
+                            light: light, opaque: false)
+                    case .original:
+                        ZStack {
+                            Color(uiColor: .secondarySystemGroupedBackground)
+                            if let image {
+                                Image(uiImage: image).resizable().scaledToFill()
+                                    .frame(width: proxy.size.width, height: proxy.size.height)
+                                    .clipped()
+                            } else {
+                                Image(systemName: symbol).font(.title2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                    }
+                }
+                .task(id: source) {
+                    let request = source
+                    if requested != request { requested = request; image = nil }
+                    let result = await Task.detached(priority: .utility) { () -> CGImage? in
+                        switch request {
+                        case .original(let pack, let ready):
+                            return WatchThemeThumbnailCache.original(pack, ready: ready)
+                        case .glass:
+                            return GlassPhotoDisk.loadGalleryThumbnail()
+                        }
+                    }.value
+                    guard !Task.isCancelled, requested == request else { return }
+                    image = result.map { UIImage(cgImage: $0) }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        
+        '''+marker)
+        w=edit(w,'''    private var settingsThemeRow: AnyView {''',r'''    // Gallery-only stills. The real theme renderer and preference transition are unchanged.
+            private func themeGalleryPreview(_ value: WatchTheme, icon: String) -> AnyView {
+                switch value {
+                case .lighthouse:
+                    return AnyView(LighthouseBackground(stillOnly: true))
+                case .snow:
+                    return AnyView(SnowBackground(lighting: snowLighting)
+                        .environment(\.accessibilityReduceMotion, true))
+                case .aurora:
+                    return AnyView(AuroraBackground(palette: auroraPalette)
+                        .environment(\.accessibilityReduceMotion, true))
+                case .neonOrbit:
+                    return AnyView(WatchGalleryPhotoPreview(source: .original(.icu, ready: originalThemeAssets.ready.contains(.icu)), symbol: icon))
+                case .firelight:
+                    return AnyView(WatchGalleryPhotoPreview(source: .original(.fogata, ready: originalThemeAssets.ready.contains(.fogata)), symbol: icon))
+                case .ronin:
+                    return AnyView(WatchGalleryPhotoPreview(source: .original(.ronin, ready: originalThemeAssets.ready.contains(.ronin)), symbol: icon))
+                case .glass:
+                    return AnyView(WatchGalleryPhotoPreview(source: .glass(glassCustomPhoto.map { ObjectIdentifier($0) }), light: glassLightSelection))
+                case .system:
+                    return AnyView(HStack(spacing: 0) {
+                        Color(uiColor: UIColor.systemGroupedBackground.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)))
+                        systemCharcoal
+                    })
+                }
+            }
+        
+            private var settingsThemeRow: AnyView {''')
+        w=edit(w,'''            WatchLiquidChoice(id: value.rawValue, title: Text(title), icon: icon, selected: theme == value) {
+                        themeSelection = value.rawValue
+                    }''','''            WatchLiquidChoice(id: value.rawValue, title: Text(title), icon: icon, selected: theme == value,
+                                      preview: themeGalleryPreview(value, icon: icon)) {
+                        themeSelection = value.rawValue
+                    }''')
+        assert w.count('themeGalleryPreview(value, icon: icon)')==1
+        assert s.count('ipa-watch-theme-gallery-" + choice.id')==1
+        assert '(.neonOrbit, "theme-icu", "eye")' in w
+        assert 'customChoices + [(.glass, "theme-glass", "photo"), (.system, "theme-system", "gearshape")]' in w
+        assert 'withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86))' in s
+        if not dry:
+            actions.write_text(s); watch.write_text(w)
+        print('Gallery real static previews, verified frame cache, order and transition anchors passed')
+        IPA_MOTION13_PATCH_4
+        echo 'fabd803b76700fb59c0982b7fa7ec66390ec02027435239980ac27b0f7a82835  '"$RUNNER_TEMP/thumbnails.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/thumbnails.py"
+        grep -Fq 'private let sweepPeriod: TimeInterval = 8.0' ios/Sources/WatchView.swift
+        grep -Fq 'ipa-watch-signing-journey-action-card' ios/Sources/LocalSigning.swift
+        grep -Fq 'themeGalleryPreview(value, icon: icon)' ios/Sources/WatchView.swift
+        grep -Fq 'ipa-watch-check-source-summary' ios/Sources/WatchView.swift
+        grep -Fq 'https://github.com/OpenMinis/OpenMinis' ios/Sources/PublisherShowcases.json
+        echo 'Motion feedback and platform selection regressions applied.'
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -3217,7 +4481,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        ruby -ryaml -e 'steps=YAML.load_file(ARGV[0]).fetch("jobs").fetch("build").fetch("steps"); step=steps.fetch(ARGV[1].to_i); abort "wrong recipe" unless step.fetch("name")==ARGV[2]; s=step.fetch("run"); s=s.sub(/-parallel-testing-enabled NO/, "-only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/SigningMotionTests -only-testing:IPAWatchTests/WatchMotionSwipeTests -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps -only-testing:IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval -parallel-testing-enabled NO"); print s' beta-overlay/.github/workflows/ipa-watch-paired-diagnostics-b15.yml 28 'Test original theme packs and unchanged app logic' > "$RUNNER_TEMP/ipa14-step-28.sh"
+        ruby -ryaml -e 'steps=YAML.load_file(ARGV[0]).fetch("jobs").fetch("build").fetch("steps"); step=steps.fetch(ARGV[1].to_i); abort "wrong recipe" unless step.fetch("name")==ARGV[2]; s=step.fetch("run"); s=s.sub(/-parallel-testing-enabled NO/, "-only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/SigningMotionTests -only-testing:IPAWatchTests/WatchMotionSwipeTests -only-testing:IPAWatchTests/MixedPlatformReleaseTests -only-testing:IPAWatchTests/CoreTests/testAtomUsesTheReleaseLinkAndDecodesTheTag -only-testing:IPAWatchTests/CoreTests/testChannelAndLegacyMigrationInputs -only-testing:IPAWatchUITests/IPAWatchUITests/testUnverifiedBuildsListNamesAndOpensDetails -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps -only-testing:IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval -parallel-testing-enabled NO"); print s' beta-overlay/.github/workflows/ipa-watch-paired-diagnostics-b15.yml 28 'Test original theme packs and unchanged app logic' > "$RUNNER_TEMP/ipa14-step-28.sh"
         bash "$RUNNER_TEMP/ipa14-step-28.sh"
     - uses: actions/cache@v4
       with:
@@ -3242,7 +4506,7 @@ jobs:
         test -s "$archive"
         xcodebuild build -project ios/IPAWatch.xcodeproj -scheme IPAWatch \
           -configuration Release -destination 'generic/platform=iOS' \
-          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=12 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
+          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=13 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
           SWIFT_OBJC_BRIDGING_HEADER="$library/ffi/idevice.h" \
           OTHER_LDFLAGS="$archive -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation"
         app="$build_dir/Build/Products/Release-iphoneos/IPAWatch.app"
@@ -3270,7 +4534,7 @@ jobs:
         grep -Fq 'direct-scan-loading' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: direct-scan-loading' >&2; exit 1; }
         grep -Fq 'https://www.reddit.com/user/3ameral3otaibi/' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: https://www.reddit.com/user/3ameral3otaibi/' >&2; exit 1; }
         test ! -d "$app/PlugIns/InventoryTunnelProbe.appex"
-        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 12
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 13
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 1.4
 
         plist="$app/Info.plist"
@@ -3370,12 +4634,12 @@ jobs:
         import sys
         source=Path('beta-overlay/.github/validation/package-release-138.py').read_text()
         assert 'CFBundleShortVersionString"]=="1.3.8"' in source
-        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="12"'))
+        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="13"'))
         PY_PACKAGE
         stage="$RUNNER_TEMP/ipa14-private"
         mkdir -p "$stage" "$RUNNER_TEMP/ipa14-encrypted"
-        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta12-unsigned.ipa"
-        python3 - "$stage/IPA-Watch-1.4-beta12-unsigned.ipa" <<'PY_BACKGROUND'
+        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta13-unsigned.ipa"
+        python3 - "$stage/IPA-Watch-1.4-beta13-unsigned.ipa" <<'PY_BACKGROUND'
         import plistlib, sys
         from zipfile import ZipFile
         with ZipFile(sys.argv[1]) as z:
@@ -3391,44 +4655,44 @@ jobs:
                     assert q[key], (lang,key)
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
-        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta12-unsigned.ipa > SHA256SUMS.txt)
+        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta13-unsigned.ipa > SHA256SUMS.txt)
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
-        MIIENzCCAp+gAwIBAgIUVoVmw70784io321cIUO03OtPqvQwDQYJKoZIhvcNAQEL
-        BQAwKzEpMCcGA1UEAwwgSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTIw
-        HhcNMjYxMjI2MTgxMDE4WhcNMjcwMTAyMTgxMDE4WjArMSkwJwYDVQQDDCBJUEEg
-        V2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMjCCAaIwDQYJKoZIhvcNAQEBBQAD
-        ggGPADCCAYoCggGBAL3kqoMJFgbvN/T1hhsQaB1J8dC/wWXaB4nRKNtKiaN0+Mll
-        wSSHjdPUWfDu8Ij5hpyP3xrLHlxBfQs6bUUfUTYsJk8Z/mdbG6X2gLXJ2PaALqyy
-        /vVYicxbWhkqXkkS7Av3d3Ph/LcoYa/Prop6Mg8sWsjRVdQAdqHYhcr+rgVcK8gA
-        AEgfLVNYk1woWf5I3kMlEhKx58U74t4wTDSVsgI366OsuIIB/dLz102Hym45YHob
-        53PNNAQYiaqEcvVoxuOeZSyOe+fw9U2aeGL1jigPTIZlPL4XyjjvbwPC9MGHRORL
-        UI2d2CisAo35IPocs0X4juaWyejqGVAIWmr9D9TIpwek/o0fVD4NRbIDqP/D+W+M
-        TMMuX2Oy6xXektCwgsfDdds0dV4kdZBbugzbUHk/A9esDk/x2pbtuuMFEgwR9Ef0
-        DKYNv305PZIXUCOeQviYcZu6kd5qlwwi5uXYAvHzrrOiLbJvN8tOk0HGUclngtt7
-        Dv74Y1Ko16HzRY5PtwIDAQABo1MwUTAdBgNVHQ4EFgQUgbI0PjRHoYuxF6RPnqZ9
-        LaCc4wcwHwYDVR0jBBgwFoAUgbI0PjRHoYuxF6RPnqZ9LaCc4wcwDwYDVR0TAQH/
-        BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAgRADjoiG4yGxrZpEPOiY54YbtgY2
-        +geZJYRwPMegj7QJ5wRiG1JGLbyWz4gUU8CyQcN2SBuMNRT9Ofn59LXFAEPTBRMG
-        nusknyfu08wB7w+LqZzkSJ5TrZMtohvbaV8oOirQJmWnJxnD8Htkv/yOJredgkNW
-        C+II5ql9kxvvb0xI4fzeFYZHJwEluv+Mk6kbpK7kL3rmli/RDeCIv5RUdPjoukxj
-        OsaviouUovyFZADlVvYeMH/ZbnDSNuzWpQTnPjK8u9+uWm9MszsshZnpGDM89kZr
-        Wyrim711yFTk1lhAP3f1KJypM/mBwa5m3h9fCKsU8XMlGVVdsSa0SdIZVoB9n1ek
-        zaV9rRzfJqw+W9/AF2RHXTKmYmnro/1objVAWU6yorxi6XKMqhLKfB2Aw9KeGcY/
-        6k1fPRhKLY48ZVpizUfiFzHHe6IklOKm70oSBeLITclk65LHVo67QeAiNPKapIXE
-        FELBwiaZeZzqnjqfIz8AuN/Mf4FVZYcBU/G6
+        MIIENzCCAp+gAwIBAgIUaHysfkJ3eDQ3Y2KkXfP/B2UKC/MwDQYJKoZIhvcNAQEL
+        BQAwKzEpMCcGA1UEAwwgSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTMw
+        HhcNMjYxMjI2MTkzODEyWhcNMjcwMTAyMTkzODEyWjArMSkwJwYDVQQDDCBJUEEg
+        V2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMzCCAaIwDQYJKoZIhvcNAQEBBQAD
+        ggGPADCCAYoCggGBALIhxD2YUcH11aEidSVIZyYRwHleqi1HViAa1yJfd4cxsNCr
+        7FhbtIQPl4w8kLdf44cZG+QW5UikrQ50XX++T/B70iseKRit+rl819MDxgy0foyb
+        wp1weXm0F4XDB6TwFzlbiXgf9dOHLIlsrbOOQnbPb3+3koit7kO7Rb4IeSq9Gjs4
+        orYxJnMUf1Gerhy7l+0Z3kO/mQSD8b47jbwHcW08TOrFFuZBZQWr+waTj6NATPxd
+        T3bi1FwNkOOh+lYGMy2JbiHhZuAQRHBZX3LrAtb91eanJT14FFcMfODIFsuipPg1
+        KOt693CKeTGjoOgtfiQGG+5ZYU1DMnMp6uqD3zuoqG6uGn53c7qPv4UiYQ/HIvpC
+        LNRO+4HqKRfRK1DK8Um/pvnjGxgfySLlt/z7melf0KSrRJlWHFYeSuZdInYNXqOO
+        IiAWoT6Q78jKHMHSxXqAfN0WtLiiZivjLql8r+2Al7pO0fEC5F4B30zaFK38dIcW
+        jwrMTzrWQEnxppscRQIDAQABo1MwUTAdBgNVHQ4EFgQUYc3DJwuu6PvLcJKXlvZG
+        dwEp9i4wHwYDVR0jBBgwFoAUYc3DJwuu6PvLcJKXlvZGdwEp9i4wDwYDVR0TAQH/
+        BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAY2/UYU0uPDPBUVJ/FylwogrUZnJb
+        KSHBzTPUS/xFwAij15/y2QznM/lKmW/1PAECcsnvKNk4TOETeoO+R4t3gvnx3vpn
+        IV6bxz68Si19hhqfYkCVyZbArArFsnh7kU26sywBqMLXXj02ekQ5B9L+LIuXaZ/d
+        qqs1ckThWxs42qJSq4AxOC4Izh5WKaXdqkulDu3MqPcP2b6gqZuFbfHTlygkkwL0
+        0gMOLO0pJkmbq+7MVesMVsYVQ/AbXFcWoZMgm4DGoIZ/XD6yqHTzXUAySAL0OvKc
+        aiEzHQmEBOfq5uZPY95b4bdHXNSo6LK0AtlM4Z3Y6jmJkpg9KPcsvggliO9uI17A
+        X91umq+Sb7uxQ65ycEbeJpx2Q7SDdHXhV15y5meQLFwdJm6T4wL1na1LZZGekA3W
+        v55fiZkln6aZVV/5Ig//tNFzhlw57LLqlZqt+OHn8VWd6XwSvjHNXyM4LccQGN6y
+        QnIieMtf5V0u264Af0so6eyFZEfqAuYzTxOG
         -----END CERTIFICATE-----
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
         test -x "$ssl"
-        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
-        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms"
+        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
+        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms"
         echo 'Encrypted private beta ready; no cleartext artifact uploaded.'
     - name: Upload encrypted private result only
       uses: actions/upload-artifact@v4
       with:
-        name: IPA-Watch-1.4-beta12-private-encrypted-results
-        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms
+        name: IPA-Watch-1.4-beta13-private-encrypted-results
+        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms
         retention-days: 3
         if-no-files-found: error
