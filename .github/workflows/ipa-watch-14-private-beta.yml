@@ -1,4 +1,4 @@
-name: IPA Watch 1.4 private beta
+name: IPA Watch 1.4 Motion Lab private beta
 'on':
   push:
     branches:
@@ -2279,6 +2279,844 @@ jobs:
         Path(sys.argv[1]).write_text(helper+"\n"+smoke)
         PY_FIX
         swift "$RUNNER_TEMP/ipa11-directory-url-smoke.swift"
+    - name: Integrate native Motion Lab animations
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/ipa-motion-radar.py" <<'IPA_MOTION_PATCH_0'
+        #!/usr/bin/env python3
+        """Native IPA Watch Check All radar. Apply after existing verified Beta11 overlays.
+        
+        Only modifies WatchView.swift, keeps the exact CheckProgress/status logic and
+        accessibility-bearing progress/results rows. No checks, tasks, requests, storage
+        or live activities are created or changed. Usage: python3 ipa-motion-radar.py .
+        """
+        from pathlib import Path
+        import sys
+        
+        root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+        target = root / "ios/Sources/WatchView.swift"
+        s = target.read_text()
+        
+        def replace_unique(before, after, label):
+            global s
+            if s.count(before) != 1:
+                raise SystemExit(f"Radar edit {label}: expected 1 match, got {s.count(before)}")
+            s = s.replace(before, after, 1)
+        
+        helper = r'''
+            // This is display-only: checkedIDs is the store's real, persisted completion
+            // order. Keep the sample bounded so a large catalog cannot flood the view.
+            private func checkRadar(_ progress: WatchStore.CheckProgress) -> some View {
+                let ids = Array(progress.checkedIDs.suffix(6))
+                let wanted = Set(ids)
+                let matching = store.apps.reduce(into: [String: TrackedApp]()) { result, app in
+                    if wanted.contains(app.id), result[app.id] == nil { result[app.id] = app }
+                }
+                let first = max(0, progress.checkedIDs.count - ids.count)
+                let markers = ids.enumerated().compactMap { offset, id -> IPACheckRadarMarker? in
+                    guard let app = matching[id] else { return nil }
+                    let outcome: IPACheckRadarOutcome
+                    if store.errors[id] != nil || store.checkReviewReason(app) != nil || app.release == nil {
+                        outcome = .review
+                    } else if app.hasUpdate {
+                        outcome = .update
+                    } else if isUpToDate(app), app.release.map({ app.comparison(with: $0) != .buildUnverified }) == true {
+                        outcome = .current
+                    } else {
+                        // Missing optional build metadata, or a tracked-only record, is
+                        // not evidence of either an update or a fully verified match.
+                        outcome = .neutral
+                    }
+                    return IPACheckRadarMarker(app: app, slot: (first + offset) % 6, outcome: outcome)
+                }
+        
+                let diameter: CGFloat = progress.active ? 146 : 118
+                let fraction = min(1, max(0, Double(progress.overallCompleted) / Double(max(progress.overallTotal, 1))))
+                return HStack(spacing: 13) {
+                    IPACheckRadar(markers: markers, active: progress.active && store.checkingAll,
+                                  fraction: fraction, accent: themeAccent, diameter: diameter)
+                        .frame(width: diameter, height: diameter)
+                        .layoutPriority(1)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(progress.active ? LocalizedStringKey("checking") : LocalizedStringKey("refresh"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "\(progress.completed)/\(progress.total)")
+                            .font(.title2.weight(.semibold))
+                            .monospacedDigit()
+                            .minimumScaleFactor(0.65)
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                        if let latest = markers.last {
+                            Text(verbatim: latest.app.displayName)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(2)
+                            if let key = latest.outcome.label {
+                                Label(LocalizedStringKey(key), systemImage: latest.outcome.symbol)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(latest.outcome.tint(accent: themeAccent))
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(2)
+                }
+                .padding(.vertical, 7)
+                // The original progressbar, counts, disclosures and errors below remain
+                // accessible and actionable; this duplicate visual is purely decorative.
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            }
+        
+        '''
+        needle = '    @ViewBuilder\n    private var checkActivity: some View {'
+        replace_unique(needle, helper + needle, "helper")
+        replace_unique('''                ProgressView(value: Double(progress.overallCompleted), total: Double(max(progress.overallTotal, 1))) {''',
+                       '''                if progress.overallTotal > 0 {
+                            checkRadar(progress)
+                        }
+                        ProgressView(value: Double(progress.overallCompleted), total: Double(max(progress.overallTotal, 1))) {''',
+                       "active progress visual")
+        replace_unique('''                let verifiedUpdates = successful.filter(\\.hasUpdate).count
+                        Text("Checked \\(progress.completed) apps · \\(verifiedUpdates) updates")''',
+                       '''                let verifiedUpdates = successful.filter(\\.hasUpdate).count
+                        if !progress.checkedIDs.isEmpty {
+                            checkRadar(progress)
+                        }
+                        Text("Checked \\(progress.completed) apps · \\(verifiedUpdates) updates")''',
+                       "completed results visual")
+        
+        visual = r'''
+        // A static, bounded group of app markers over a separate, lightweight sweep.
+        // The clock invalidates only the sweep leaf, never the list, icon cells or store.
+        private enum IPACheckRadarOutcome {
+            case update, current, review, neutral
+        
+            var symbol: String {
+                switch self {
+                case .update: return "arrow.down.circle.fill"
+                case .current: return "checkmark.circle.fill"
+                case .review: return "exclamationmark.circle.fill"
+                case .neutral: return "circle.fill"
+                }
+            }
+        
+            var label: String? {
+                switch self {
+                case .update: return "update"
+                case .current: return "current"
+                case .review: return "ipa-package-unverified"
+                case .neutral: return nil
+                }
+            }
+        
+            func tint(accent: Color) -> Color {
+                switch self {
+                case .update: return .red
+                case .current: return .green
+                case .review: return .orange
+                case .neutral: return accent
+                }
+            }
+        }
+        
+        private struct IPACheckRadarMarker: Identifiable {
+            let app: TrackedApp
+            let slot: Int
+            let outcome: IPACheckRadarOutcome
+            var id: String { app.id }
+        }
+        
+        private struct IPACheckRadar: View {
+            let markers: [IPACheckRadarMarker]
+            let active: Bool
+            let fraction: Double
+            let accent: Color
+            let diameter: CGFloat
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        
+            private var markerSize: CGFloat { diameter > 130 ? 26 : 22 }
+        
+            var body: some View {
+                ZStack {
+                    Circle()
+                        .fill(Color(uiColor: .secondarySystemBackground).opacity(0.78))
+                    Path { path in
+                        path.move(to: CGPoint(x: diameter / 2, y: 9))
+                        path.addLine(to: CGPoint(x: diameter / 2, y: diameter - 9))
+                        path.move(to: CGPoint(x: 9, y: diameter / 2))
+                        path.addLine(to: CGPoint(x: diameter - 9, y: diameter / 2))
+                    }
+                    .stroke(accent.opacity(0.22), lineWidth: 0.75)
+                    ForEach(0..<3) { index in
+                        Circle()
+                            .strokeBorder(accent.opacity(0.25), lineWidth: 0.85)
+                            .frame(width: diameter * (0.25 + CGFloat(index) * 0.25),
+                                   height: diameter * (0.25 + CGFloat(index) * 0.25))
+                    }
+                    IPACheckRadarSweep(accent: accent, active: active)
+                        .frame(width: diameter - 6, height: diameter - 6)
+                    Circle()
+                        .strokeBorder(accent.opacity(0.30), lineWidth: 1.2)
+                    // Ring progress comes exclusively from completed work, not sweep time.
+                    Circle()
+                        .trim(from: 0, to: CGFloat(fraction))
+                        .stroke(accent.opacity(0.88), style: StrokeStyle(lineWidth: 2.1, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(1.5)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: fraction)
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: diameter > 130 ? 19 : 15, weight: .semibold))
+                        .foregroundStyle(accent)
+                    markerLayer
+                        .animation(active && !reduceMotion ? .easeOut(duration: 0.19) : nil,
+                                   value: markers.map(\.id))
+                }
+                .frame(width: diameter, height: diameter)
+                .clipped()
+            }
+        
+            private var markerLayer: some View {
+                ZStack {
+                    ForEach(markers) { marker in
+                        let angle = Double(marker.slot) * 2 * Double.pi / 6 - Double.pi / 2
+                        let radius = diameter * 0.337
+                        radarMarker(marker)
+                            .position(x: diameter / 2 + CGFloat(cos(angle)) * radius,
+                                      y: diameter / 2 + CGFloat(sin(angle)) * radius)
+                            .transition(reduceMotion ? .identity : .opacity)
+                    }
+                }
+                .frame(width: diameter, height: diameter)
+            }
+        
+            private func radarMarker(_ marker: IPACheckRadarMarker) -> some View {
+                let tint = marker.outcome.tint(accent: accent)
+                return IPACheckRadarIcon(app: marker.app, size: markerSize, tint: tint)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(tint.opacity(0.78), lineWidth: 1.4)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: marker.outcome.symbol)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(tint)
+                            .padding(1)
+                            .background(Circle().fill(Color(uiColor: .secondarySystemBackground)))
+                            .offset(x: 3, y: 3)
+                    }
+            }
+        }
+        
+        private struct IPACheckRadarSweep: View {
+            let accent: Color
+            let active: Bool
+            @Environment(\.scenePhase) private var scenePhase
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        
+            var body: some View {
+                if active && scenePhase == .active && !reduceMotion {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                        let time = context.date.timeIntervalSinceReferenceDate
+                        let angle = time.truncatingRemainder(dividingBy: 2.8) / 2.8 * 360
+                        Circle()
+                            .fill(AngularGradient(gradient: Gradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .clear, location: 0.73),
+                                .init(color: accent.opacity(0.09), location: 0.86),
+                                .init(color: accent.opacity(0.34), location: 0.995),
+                                .init(color: .clear, location: 1)
+                            ]), center: .center))
+                            .rotationEffect(.degrees(angle))
+                    }
+                }
+            }
+        }
+        
+        // No AsyncImage/network request in this scrolling/high-frequency surface.
+        // Use artwork already provided by the app record or cached HTTP data only.
+        private struct IPACheckRadarIcon: View {
+            let app: TrackedApp
+            let size: CGFloat
+            let tint: Color
+        
+            var body: some View {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.28))
+                    if let image = availableImage {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Text(String(app.displayName.prefix(2)).uppercased())
+                            .font(.system(size: max(8, size * 0.39), weight: .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                    }
+                }
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        
+            private var availableImage: UIImage? {
+                if let data = app.iconData, let image = UIImage(data: data) { return image }
+                if app.hasKeyReachShowcase, let image = UIImage(named: "KeyReachSuggestedIcon") { return image }
+                if app.bundleId?.lowercased() == "com.xitrix.itorrent2" ||
+                    (app.bundleId == nil && app.repo.lowercased() == "xitrix/itorrent"),
+                   let image = UIImage(named: "ITorrentIcon") { return image }
+                guard let url = app.displayIconURL, publicURL(url.absoluteString) != nil,
+                      let cached = URLCache.shared.cachedResponse(for: URLRequest(url: url)),
+                      cached.data.count <= 2_000_000 else { return nil }
+                return UIImage(data: cached.data)
+            }
+        }
+        
+        '''
+        marker = 'private struct ActivitySheet: UIViewControllerRepresentable {'
+        replace_unique(marker, visual + marker, "local radar views")
+        
+        # Preserve real progress and summary identifiers; never create a network request or
+        # alter refresh execution. These source assertions also detect unexpected overlays.
+        assert s.count('checkRadar(progress)') == 2
+        assert '.accessibilityIdentifier("ipa-watch-check-progress")' in s
+        assert '.accessibilityIdentifier("ipa-watch-check-summary")' in s
+        assert 'let completed = await store.checkAll()' in s
+        assert s.count('private struct IPACheckRadar: View') == 1
+        assert 'TimelineView(.animation(minimumInterval: 1.0 / 30.0))' in s
+        assert 'active && scenePhase == .active && !reduceMotion' in s
+        assert 'progress.checkedIDs.suffix(6)' in s
+        target.write_text(s)
+        print(f"PASS native check radar applied to {target}: real progress, limited markers, isolated foreground sweep")
+        
+        IPA_MOTION_PATCH_0
+        echo '99389ac45b1b5e08d754b07d81314ac0e74ec3e23acee40e27914cfa2da6d8d6  '"$RUNNER_TEMP/ipa-motion-radar.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/ipa-motion-radar.py"
+        cat > "$RUNNER_TEMP/ipa-motion-themes-swipe.py" <<'IPA_MOTION_PATCH_1'
+        from pathlib import Path
+        root=Path('ios/Sources')
+        p=root/'WatchView.swift'
+        s=p.read_text()
+        def edit(a,b):
+         global s
+         assert s.count(a)==1,(a[:140],s.count(a))
+         s=s.replace(a,b,1)
+        edit('    @State private var revealedRemovalID: String?', '    @State private var revealedRemovalID: String?\n    @State private var pendingMotionRemovalID: String?')
+        edit('            .sheet(isPresented: $showAppFolderEditor) { appsFolderEditorContent }', '''            .sheet(isPresented: $showAppFolderEditor) { appsFolderEditorContent }
+                    .confirmationDialog("remove-from-my-apps", isPresented: Binding(
+                        get: { pendingMotionRemovalID != nil },
+                        set: { if !$0 { pendingMotionRemovalID = nil } }
+                    ), titleVisibility: .visible, presenting: pendingMotionRemovalID) { id in
+                        Button("remove", role: .destructive) {
+                            if let app = store.apps.first(where: { $0.id == id }) { removeFromMyApps(app) }
+                            pendingMotionRemovalID = nil
+                        }
+                        Button("cancel-source", role: .cancel) { pendingMotionRemovalID = nil }
+                    } message: { id in
+                        Text(verbatim: store.apps.first(where: { $0.id == id })?.displayName ?? "")
+                    }''')
+        edit('    private var settingsPageBackdrop: AnyView { AnyView(themeBackground) }', '''    private var settingsPageBackdrop: AnyView {
+                // Shared original theme playback remains unchanged.
+                AnyView(ZStack {
+                    themeBackground.id(themeSelection).transition(.opacity)
+                }.animation(reduceMotion || store.checkingAll ? nil : .easeInOut(duration: 0.22), value: themeSelection))
+            }''')
+        a=s.index('    private func removableAppRow(_ app: TrackedApp) -> some View {')
+        b=s.index('    private func folderMoveMenu(_ app: TrackedApp)',a)
+        s=s[:a]+'''    private func removableAppRow(_ app: TrackedApp) -> some View {
+                let row = AnyView(HStack(alignment: .top, spacing: 10) {
+                    appRow(app).frame(maxWidth: .infinity, alignment: .leading)
+                    if app.inMyApps && !appFolders.isEmpty { folderMoveMenu(app) }
+                })
+                let actions = AnyView(HStack(spacing: 1) {
+                    if app.canCheck {
+                        Button {
+                            revealedRemovalID = nil
+                            field = nil
+                            Task { await store.check(app.id, refresh: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.gray.opacity(0.92))
+                                .foregroundStyle(.white)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.pending.contains(app.id))
+                        .accessibilityLabel(Text("check"))
+                        .accessibilityIdentifier("ipa-watch-swipe-check")
+                    }
+                    removalButton(app)
+                })
+                return MotionTrackedAppSwipe(isOpen: Binding(
+                    get: { revealedRemovalID == app.id },
+                    set: { opened in
+                        if opened { revealedRemovalID = app.id }
+                        else if revealedRemovalID == app.id { revealedRemovalID = nil }
+                    }
+                ), actionWidth: app.canCheck ? 136 : 68, row: row, actions: actions)
+            }
+        
+        '''+s[b:]
+        a=s.index('    private func removalButton(_ app: TrackedApp) -> some View {')
+        b=s.index('    private func cardStatus(_ app: TrackedApp)',a)
+        s=s[:a]+'''    private func removalButton(_ app: TrackedApp) -> some View {
+                Button {
+                    guard !store.pending.contains(app.id) else { return }
+                    revealedRemovalID = nil
+                    pendingMotionRemovalID = app.id
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.red)
+                        .foregroundStyle(.white)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.pending.contains(app.id))
+                .accessibilityLabel(Text("remove"))
+                .accessibilityIdentifier("ipa-watch-swipe-remove")
+            }
+        
+        '''+s[b:]
+        p.write_text(s)
+        p=root/'WatchLiquidActions.swift'
+        s=p.read_text()
+        edit('''            if expanded {
+                        panel
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -5)))
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        
+            private var trigger: some View {''', r'''            if expanded {
+                        panel
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -5)))
+                    } else if !dynamicTypeSize.isAccessibilitySize {
+                        gallery
+                            .transition(reduceMotion ? .identity : .opacity)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        
+            @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+        
+            // Uses the real existing theme choices; the selected live background is the preview.
+            private var gallery: some View {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(themes) { choice in
+                                Button { choice.action() } label: {
+                                    VStack(spacing: 7) {
+                                        Image(systemName: choice.icon)
+                                            .font(.title2.weight(.semibold))
+                                            .accessibilityHidden(true)
+                                        choice.title
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.center)
+                                    }
+                                    .foregroundStyle(.primary)
+                                    .padding(7)
+                                    .frame(width: 102, height: 78)
+                                    .background(Color.primary.opacity(choice.selected ? 0.13 : 0.045), in: RoundedRectangle(cornerRadius: 14))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 14)
+                                            .strokeBorder(Color.primary.opacity(choice.selected ? 0.55 : 0.18), lineWidth: choice.selected ? 1.5 : 0.75)
+                                    }
+                                    .scaleEffect(choice.selected || reduceMotion ? 1 : 0.96)
+                                    .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: choice.selected)
+                                    .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel(choice.title)
+                                .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                                .accessibilityIdentifier("ipa-watch-theme-gallery-" + choice.id)
+                                .id(choice.id)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 2)
+                    }
+                    .onAppear { proxy.scrollTo(selectedTheme.id, anchor: .center) }
+                    .onChange(of: selectedTheme.id) { value in
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86)) {
+                            proxy.scrollTo(value, anchor: .center)
+                        }
+                    }
+                    .accessibilityIdentifier("ipa-watch-theme-gallery")
+                }
+            }
+        
+            private var trigger: some View {''')
+        p.write_text(s)
+        p=root/'MotionTrackedAppSwipe.swift'
+        assert not p.exists()
+        p.write_text(r'''import SwiftUI
+        
+        // Bounded directional geometry: gestures only reveal actions, never execute them.
+        enum WatchMotionSwipeGeometry {
+            static func isHorizontal(_ x: CGFloat, _ y: CGFloat) -> Bool {
+                abs(x) >= 12 && abs(x) > abs(y) * 1.35
+            }
+            static func reveal(width: CGFloat, opened: Bool, delta: CGFloat) -> CGFloat {
+                max(0, min(width, (opened ? width : 0) + delta))
+            }
+            static func shouldOpen(width: CGFloat, opened: Bool, delta: CGFloat, projected: CGFloat) -> Bool {
+                let actual = reveal(width: width, opened: opened, delta: delta)
+                let prediction = reveal(width: width, opened: opened, delta: projected)
+                if opened { return actual > width * 0.50 && prediction > width * 0.35 }
+                return actual >= min(50, width * 0.40) || (actual >= 18 && prediction >= width * 0.50)
+            }
+        }
+        
+        struct MotionTrackedAppSwipe: View {
+            @Binding var isOpen: Bool
+            let actionWidth: CGFloat
+            let row: AnyView
+            let actions: AnyView
+            @GestureState(resetTransaction: Transaction(animation: .interactiveSpring(response: 0.26, dampingFraction: 0.86))) private var drag: CGFloat = 0
+            @Environment(\.layoutDirection) private var direction
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        
+            private var sign: CGFloat { direction == .rightToLeft ? 1 : -1 }
+            private var reveal: CGFloat { WatchMotionSwipeGeometry.reveal(width: actionWidth, opened: isOpen, delta: drag) }
+            private var spring: Animation? { reduceMotion ? nil : .interactiveSpring(response: 0.26, dampingFraction: 0.86) }
+        
+            private func settle(_ opened: Bool) {
+                withAnimation(spring) { isOpen = opened }
+            }
+        
+            var body: some View {
+                row
+                    .contentShape(Rectangle())
+                    .offset(x: sign * reveal)
+                    .overlay(alignment: .trailing) {
+                        // Fixed width buttons, clipped to the finger's reveal.
+                        actions.frame(width: actionWidth)
+                            .frame(width: reveal, alignment: .trailing)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 13))
+                            .contentShape(Rectangle())
+                            .allowsHitTesting(isOpen && abs(drag) < 1)
+                            .accessibilityHidden(!isOpen)
+                    }
+                    .clipped()
+                    .simultaneousGesture(DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                        .updating($drag) { value, state, transaction in
+                            let x = value.translation.width, y = value.translation.height
+                            guard WatchMotionSwipeGeometry.isHorizontal(x, y) else { return }
+                            transaction.animation = nil
+                            state = sign * x
+                        }
+                        .onEnded { value in
+                            let x = value.translation.width, y = value.translation.height
+                            guard WatchMotionSwipeGeometry.isHorizontal(x, y) else { return }
+                            settle(WatchMotionSwipeGeometry.shouldOpen(width: actionWidth, opened: isOpen,
+                                delta: sign * x, projected: sign * value.predictedEndTranslation.width))
+                        })
+                    .animation(spring, value: isOpen)
+                    .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
+                    .accessibilityAction(named: Text("remove")) { settle(true) }
+            }
+        }
+        ''')
+        p=Path('ios/Tests/WatchMotionSwipeTests.swift')
+        assert not p.exists()
+        p.write_text('''import XCTest
+        @testable import IPAWatch
+        
+        final class WatchMotionSwipeTests: XCTestCase {
+            func testRevealIsClampedAndVerticalScrollIgnored() {
+                XCTAssertFalse(WatchMotionSwipeGeometry.isHorizontal(7, 30))
+                XCTAssertTrue(WatchMotionSwipeGeometry.isHorizontal(42, 12))
+                XCTAssertEqual(WatchMotionSwipeGeometry.reveal(width: 136, opened: false, delta: 1000), 136)
+                XCTAssertEqual(WatchMotionSwipeGeometry.reveal(width: 136, opened: true, delta: -1000), 0)
+            }
+            func testSwipeSettlementDoesNotOpenForSmallMovementAndCanClose() {
+                XCTAssertFalse(WatchMotionSwipeGeometry.shouldOpen(width: 136, opened: false, delta: 5, projected: 25))
+                XCTAssertTrue(WatchMotionSwipeGeometry.shouldOpen(width: 136, opened: false, delta: 62, projected: 80))
+                XCTAssertFalse(WatchMotionSwipeGeometry.shouldOpen(width: 136, opened: true, delta: -90, projected: -100))
+            }
+        }
+        ''')
+        print('Motion gallery/row patch applied; UI only, original artwork untouched')
+        IPA_MOTION_PATCH_1
+        echo '114cfc136874313fd55853d11785fe789a08d9a0c289f491997c4cbca1dbd2c4  '"$RUNNER_TEMP/ipa-motion-themes-swipe.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/ipa-motion-themes-swipe.py"
+        cat > "$RUNNER_TEMP/ipa-motion-sign-journey.py" <<'IPA_MOTION_PATCH_2'
+        #!/usr/bin/env python3
+        from pathlib import Path
+        import sys
+        root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path('.')
+        dry = '--dry-run' in sys.argv
+        p = root / 'ios/Sources/LocalSigning.swift'
+        s = p.read_text()
+        def edit(body, old, new):
+            assert body.count(old) == 1, (old[:150], body.count(old))
+            return body.replace(old, new, 1)
+        s = edit(s, '    @State private var phase: LocalizedStringKey?', '''    @State private var phase: LocalizedStringKey?
+            @State private var signingMotion: IPAWatchSigningMotion?''')
+        s = edit(s, '            if let phase { ProgressView(phase) }', '''            IPAWatchSigningMotionRail(motion: signingMotion, localInput: source == nil, hasPackage: hasPackage)
+                        .padding(.vertical, 8)
+                        .accessibilityIdentifier("ipa-watch-signing-journey")
+                    if let phase { ProgressView(phase) }''')
+        s = edit(s, '    private func discardOutput() {', '''    private func discardOutput() {
+                signingMotion = nil''')
+        a = s.index('    private func start(exportOnly: Bool = false) {')
+        b = s.index('\n}\n// Present the system picker', a)
+        t = s[a:b]
+        t = edit(t, '''        phase = chosen == nil ? "local-sign-signing" : "downloading-ipa"
+                Task { @MainActor in
+                    defer { phase = nil }''', '''        phase = chosen == nil ? "local-sign-signing" : "downloading-ipa"
+                let motionID = UUID()
+                signingMotion = IPAWatchSigningMotion(id: motionID, localInput: chosen == nil, exportOnly: exportOnly,
+                    stage: chosen == nil ? .signing : .input, outcome: .running)
+                Task { @MainActor in
+                    defer {
+                        if signingMotion?.id == motionID && signingMotion?.outcome == .running {
+                            signingMotion?.outcome = .stopped
+                        }
+                        phase = nil
+                    }''')
+        t = edit(t, '''                phase = "local-sign-signing"
+                        let certificate: URL''', '''                phase = "local-sign-signing"
+                        if signingMotion?.id == motionID { signingMotion?.stage = .signing }
+                        let certificate: URL''')
+        t = edit(t, '''                file = signed
+                        if exportOnly {
+                            status = "local-sign-ready"
+                        } else {''', '''                file = signed
+                        if exportOnly {
+                            if signingMotion?.id == motionID { signingMotion?.outcome = .exported }
+                            status = "local-sign-ready"
+                        } else {
+                            // The retained verified signed IPA is real; installation is not yet complete.
+                            if signingMotion?.id == motionID { signingMotion?.stage = .install }''')
+        t = edit(t, '''                            status = "local-paired-verified"''', '''                            if signingMotion?.id == motionID { signingMotion?.outcome = .verified }
+                                    status = "local-paired-verified"''')
+        for target in ('launch', 'link'):
+            old = f'''                        openURL({target}) {{ accepted in
+                                    status = accepted ? "local-sign-confirm-ios" : "local-sign-install-request-failed"
+                                }}'''
+            new = f'''                        if signingMotion?.id == motionID {{ signingMotion?.outcome = .handingOff }}
+                                openURL({target}) {{ accepted in
+                                    if signingMotion?.id == motionID {{
+                                        signingMotion?.outcome = accepted ? .confirmIOS : .stopped
+                                    }}
+                                    status = accepted ? "local-sign-confirm-ios" : "local-sign-install-request-failed"
+                                }}'''
+            t = edit(t, old, new)
+        s = s[:a] + t + s[b:]
+        marker = '// Present the system picker as its own UIKit controller instead of embedding'
+        swift = r'''
+        // Actual operation milestones only; openURL acceptance is not verified installation.
+        struct IPAWatchSigningMotion {
+            enum Stage: Int, CaseIterable, Equatable { case input, signing, install }
+            enum Outcome: Equatable { case running, handingOff, confirmIOS, verified, exported, stopped }
+            enum NodeState: Equatable {
+                case waiting, active, complete, needsConfirmation, stopped, skipped
+                var key: LocalizedStringKey {
+                    switch self {
+                    case .waiting: return "sign-motion-waiting"
+                    case .active: return "sign-motion-active"
+                    case .complete: return "sign-motion-complete"
+                    case .needsConfirmation: return "sign-motion-confirm"
+                    case .stopped: return "sign-motion-stopped"
+                    case .skipped: return "sign-motion-skipped"
+                    }
+                }
+                var color: Color {
+                    switch self {
+                    case .waiting, .skipped: return .secondary
+                    case .active: return .accentColor
+                    case .complete: return .green
+                    case .needsConfirmation: return .orange
+                    case .stopped: return .red
+                    }
+                }
+            }
+            let id: UUID
+            let localInput: Bool
+            let exportOnly: Bool
+            var stage: Stage
+            var outcome: Outcome
+            func node(_ candidate: Stage) -> NodeState {
+                if candidate == .install && exportOnly { return .skipped }
+                if outcome == .verified { return .complete }
+                if outcome == .exported && candidate != .install { return .complete }
+                if candidate.rawValue < stage.rawValue { return .complete }
+                if candidate.rawValue > stage.rawValue { return .waiting }
+                switch outcome {
+                case .running, .handingOff: return .active
+                case .confirmIOS: return .needsConfirmation
+                case .stopped: return .stopped
+                case .exported, .verified: return .complete
+                }
+            }
+        }
+        private struct IPAWatchSigningMotionRail: View {
+            typealias Motion = IPAWatchSigningMotion
+            let motion: Motion?
+            let localInput: Bool
+            let hasPackage: Bool
+            @Environment(\.accessibilityReduceMotion) private var reduceMotion
+            @Environment(\.layoutDirection) private var direction
+            private func state(_ stage: Motion.Stage) -> Motion.NodeState {
+                if let motion { return motion.node(stage) }
+                if stage == .input && localInput && hasPackage { return .complete }
+                return .waiting
+            }
+            private func label(_ stage: Motion.Stage) -> LocalizedStringKey {
+                switch stage {
+                case .input: return localInput ? "sign-motion-input" : "sign-motion-download"
+                case .signing: return "sign-motion-sign"
+                case .install: return "sign-motion-install"
+                }
+            }
+            private func symbol(_ stage: Motion.Stage) -> String {
+                switch stage {
+                case .input: return localInput ? "doc.zipper" : "arrow.down.to.line"
+                case .signing: return "signature"
+                case .install: return "iphone"
+                }
+            }
+            private func node(_ stage: Motion.Stage) -> some View {
+                let value = state(stage)
+                let imageName = value == .complete ? "checkmark" : value == .stopped ? "exclamationmark" :
+                    value == .needsConfirmation ? "clock" : symbol(stage)
+                return VStack(spacing: 4) {
+                    Image(systemName: imageName)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(value.color)
+                        .frame(width: 44, height: 44)
+                        .background(Color(uiColor: .secondarySystemBackground), in: Circle())
+                        .overlay { Circle().strokeBorder(value.color.opacity(value == .waiting ? 0.25 : 0.65), lineWidth: 1.5) }
+                        .accessibilityHidden(true)
+                    Text(label(stage)).font(.caption.weight(.semibold))
+                        .lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                    Text(value.key).font(.caption2).foregroundStyle(value.color)
+                        .lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityElement(children: .combine)
+            }
+            private var showToken: Bool {
+                guard let motion else { return false }
+                return motion.outcome == .running || motion.outcome == .handingOff || motion.outcome == .confirmIOS
+            }
+            var body: some View {
+                VStack(spacing: 3) {
+                    GeometryReader { geo in
+                        let width = geo.size.width
+                        let offset = CGFloat(motion?.stage.rawValue ?? 0)
+                        let center = width * (offset + 0.5) / 3
+                        Image(systemName: "doc.zipper")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 28, height: 28)
+                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            .position(x: direction == .rightToLeft ? width - center : center, y: 14)
+                            .opacity(showToken ? 1 : 0)
+                    }
+                    .frame(height: 28)
+                    .accessibilityHidden(true)
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(Motion.Stage.allCases, id: \.rawValue) { stage in node(stage) }
+                    }
+                    .background(alignment: .top) {
+                        GeometryReader { geo in
+                            let span = geo.size.width * 2 / 3
+                            let fraction = CGFloat(motion?.stage.rawValue ?? 0) / 2
+                            Capsule().fill(Color.secondary.opacity(0.2))
+                                .overlay(alignment: .leading) { Capsule().fill(Color.accentColor.opacity(0.8)).frame(width: span * fraction) }
+                                .frame(width: span, height: 3)
+                                .position(x: geo.size.width / 2, y: 22)
+                        }
+                        .accessibilityHidden(true)
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: motion?.stage)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: motion?.outcome)
+            }
+        }
+        '''
+        s = edit(s, marker, swift + marker)
+        languages = {
+        'en': ('Input','Download','Sign','Install','Waiting','Running','Complete','Confirm in iOS','Stopped','Skipped'),
+        'ar': ('الملف','تنزيل','توقيع','تثبيت','انتظار','قيد التنفيذ','اكتمل','أكّد في iOS','توقف','تم التخطي'),
+        'de': ('Datei','Download','Signieren','Installieren','Wartet','Läuft','Fertig','In iOS bestätigen','Gestoppt','Übersprungen'),
+        'es': ('Archivo','Descarga','Firmar','Instalar','En espera','En curso','Listo','Confirma en iOS','Detenido','Omitido'),
+        'fr': ('Fichier','Télécharger','Signer','Installer','En attente','En cours','Terminé','Confirmer dans iOS','Arrêté','Ignoré'),
+        'hi': ('फ़ाइल','डाउनलोड','साइन','इंस्टॉल','प्रतीक्षा','जारी','पूर्ण','iOS में पुष्टि','रुका','छोड़ा गया'),
+        'ja': ('ファイル','ダウンロード','署名','インストール','待機中','実行中','完了','iOSで確認','停止','スキップ'),
+        'ko': ('파일','다운로드','서명','설치','대기','진행 중','완료','iOS에서 확인','중지','건너뜀'),
+        'ur': ('فائل','ڈاؤن لوڈ','دستخط','انسٹال','انتظار','جاری','مکمل','iOS میں تصدیق','رک گیا','چھوڑ دیا'),
+        }
+        keys = ('input','download','sign','install','waiting','active','complete','confirm','stopped','skipped')
+        outputs = [(p,s)]
+        for lang, words in languages.items():
+            lp = root / ('ios/Sources/' + lang + '.lproj/Localizable.strings')
+            content = lp.read_text()
+            for key, word in zip(keys, words):
+                key = 'sign-motion-' + key
+                assert key not in content, (lang,key)
+                content += '\n"' + key + '" = "' + word + '";'
+            outputs.append((lp,content + '\n'))
+        tests = root / 'ios/Tests/SigningMotionTests.swift'
+        assert not tests.exists()
+        outputs.append((tests, r'''#if os(iOS) && IPA_WATCH_LOCAL_SIGNING
+        import Foundation
+        import XCTest
+        @testable import IPAWatch
+        final class SigningMotionTests: XCTestCase {
+            func testActualStagesAndInstallHandoffAreDistinct() {
+                var progress = IPAWatchSigningMotion(id: UUID(), localInput: false, exportOnly: false,
+                                                     stage: .input, outcome: .running)
+                XCTAssertEqual(progress.node(.input), .active)
+                XCTAssertEqual(progress.node(.signing), .waiting)
+                progress.stage = .signing
+                XCTAssertEqual(progress.node(.input), .complete)
+                XCTAssertEqual(progress.node(.signing), .active)
+                XCTAssertEqual(progress.node(.install), .waiting)
+                progress.stage = .install
+                progress.outcome = .confirmIOS
+                XCTAssertEqual(progress.node(.signing), .complete)
+                XCTAssertEqual(progress.node(.install), .needsConfirmation)
+                progress.outcome = .stopped
+                XCTAssertEqual(progress.node(.install), .stopped)
+                progress.outcome = .verified
+                XCTAssertEqual(progress.node(.install), .complete)
+            }
+            func testExportSkipsInstallation() {
+                var progress = IPAWatchSigningMotion(id: UUID(), localInput: true, exportOnly: true,
+                                                     stage: .signing, outcome: .running)
+                XCTAssertEqual(progress.node(.input), .complete)
+                XCTAssertEqual(progress.node(.install), .skipped)
+                progress.outcome = .exported
+                XCTAssertEqual(progress.node(.signing), .complete)
+                XCTAssertEqual(progress.node(.install), .skipped)
+            }
+        }
+        #endif
+        '''))
+        if not dry:
+            for filename, content in outputs: filename.write_text(content)
+        print('Signing motion anchors and all localization files verified:', len(outputs), 'outputs; dry run:', dry)
+        IPA_MOTION_PATCH_2
+        echo '55b4a98d3bc54be8c3b7f403f57ba3971ce3aab978485f54b7ebdf1e0b17f256  '"$RUNNER_TEMP/ipa-motion-sign-journey.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/ipa-motion-sign-journey.py"
+        grep -Fq 'private struct IPACheckRadar: View' ios/Sources/WatchView.swift
+        grep -Fq 'IPAWatchSigningMotionRail' ios/Sources/LocalSigning.swift
+        grep -Fq 'ipa-watch-theme-gallery' ios/Sources/WatchLiquidActions.swift
+        test -s ios/Sources/MotionTrackedAppSwipe.swift
+        echo 'Native Motion Lab presentation and state tests integrated.'
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -2379,7 +3217,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        ruby -ryaml -e 'steps=YAML.load_file(ARGV[0]).fetch("jobs").fetch("build").fetch("steps"); step=steps.fetch(ARGV[1].to_i); abort "wrong recipe" unless step.fetch("name")==ARGV[2]; s=step.fetch("run"); s=s.sub(/-parallel-testing-enabled NO/, "-only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps -only-testing:IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval -parallel-testing-enabled NO"); print s' beta-overlay/.github/workflows/ipa-watch-paired-diagnostics-b15.yml 28 'Test original theme packs and unchanged app logic' > "$RUNNER_TEMP/ipa14-step-28.sh"
+        ruby -ryaml -e 'steps=YAML.load_file(ARGV[0]).fetch("jobs").fetch("build").fetch("steps"); step=steps.fetch(ARGV[1].to_i); abort "wrong recipe" unless step.fetch("name")==ARGV[2]; s=step.fetch("run"); s=s.sub(/-parallel-testing-enabled NO/, "-only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/SigningMotionTests -only-testing:IPAWatchTests/WatchMotionSwipeTests -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps -only-testing:IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval -parallel-testing-enabled NO"); print s' beta-overlay/.github/workflows/ipa-watch-paired-diagnostics-b15.yml 28 'Test original theme packs and unchanged app logic' > "$RUNNER_TEMP/ipa14-step-28.sh"
         bash "$RUNNER_TEMP/ipa14-step-28.sh"
     - uses: actions/cache@v4
       with:
@@ -2404,7 +3242,7 @@ jobs:
         test -s "$archive"
         xcodebuild build -project ios/IPAWatch.xcodeproj -scheme IPAWatch \
           -configuration Release -destination 'generic/platform=iOS' \
-          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=11 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
+          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=12 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
           SWIFT_OBJC_BRIDGING_HEADER="$library/ffi/idevice.h" \
           OTHER_LDFLAGS="$archive -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation"
         app="$build_dir/Build/Products/Release-iphoneos/IPAWatch.app"
@@ -2432,7 +3270,7 @@ jobs:
         grep -Fq 'direct-scan-loading' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: direct-scan-loading' >&2; exit 1; }
         grep -Fq 'https://www.reddit.com/user/3ameral3otaibi/' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: https://www.reddit.com/user/3ameral3otaibi/' >&2; exit 1; }
         test ! -d "$app/PlugIns/InventoryTunnelProbe.appex"
-        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 11
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 12
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 1.4
 
         plist="$app/Info.plist"
@@ -2532,12 +3370,12 @@ jobs:
         import sys
         source=Path('beta-overlay/.github/validation/package-release-138.py').read_text()
         assert 'CFBundleShortVersionString"]=="1.3.8"' in source
-        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="11"'))
+        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="12"'))
         PY_PACKAGE
         stage="$RUNNER_TEMP/ipa14-private"
         mkdir -p "$stage" "$RUNNER_TEMP/ipa14-encrypted"
-        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta11-unsigned.ipa"
-        python3 - "$stage/IPA-Watch-1.4-beta11-unsigned.ipa" <<'PY_BACKGROUND'
+        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta12-unsigned.ipa"
+        python3 - "$stage/IPA-Watch-1.4-beta12-unsigned.ipa" <<'PY_BACKGROUND'
         import plistlib, sys
         from zipfile import ZipFile
         with ZipFile(sys.argv[1]) as z:
@@ -2553,44 +3391,44 @@ jobs:
                     assert q[key], (lang,key)
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
-        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta11-unsigned.ipa > SHA256SUMS.txt)
+        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta12-unsigned.ipa > SHA256SUMS.txt)
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
-        MIIEOTCCAqGgAwIBAgIUX+fJ5zwpYVPlVww+Rcm9TA33kE4wDQYJKoZIhvcNAQEL
-        BQAwLDEqMCgGA1UEAwwhSVBBIFdhdGNoIFByaXZhdGUgQmV0YSAxMSBSZXRyeSAz
-        MB4XDTI2MTIyNjEwNDUwNVoXDTI3MDEwMjEwNDUwNVowLDEqMCgGA1UEAwwhSVBB
-        IFdhdGNoIFByaXZhdGUgQmV0YSAxMSBSZXRyeSAzMIIBojANBgkqhkiG9w0BAQEF
-        AAOCAY8AMIIBigKCAYEA0HaPttvtl7V34vUDIEl43EagEKLW8VCCsS9vN6m6QXmi
-        /7lGvE1fA9Vg3WlxTd6bosspYepu8+rGTNstyO9QfX8ZQpyOw7jhIkRIf+75C6RD
-        O3i6PrJP+6Us0F2Gsf2mSu+M4O6rwxZZjPatS7OoVK5Esq/zg+u4mU/zO/eG5I15
-        aieCYfIjdhiqzjq7ZnY/ZVP+OqJZlIXa0+EdpiGjcnpY9IeTPJdeZWDsEWX86h7U
-        +LrusyB00yNlAcEvj7eJuRc10ObESed/o4MMQDOgxfuCUPIl6wSi3j9IblBqKIoL
-        eGUNJZyyDvHoUcX4vdY4hW+sOt+zrqCUPZ6YCvWKjc39qSRge13lULl2PX28fuz/
-        Eqn5VDX5u1t/RlGQb+IA6X7CIXBtoMTvogYAB7hSe19z4cjyEve8NKsUAwl3kYAa
-        nip3PgjEeKfFD7MZdmLQ8AJAIFF0ZSquaX8isc7AWpmD8yIqvbcwwpe7A2FCc9du
-        US0Qc7JwFmWMGVrtphc5AgMBAAGjUzBRMB0GA1UdDgQWBBRgYawXzS+ocMgl/R85
-        hQMNb6p6aDAfBgNVHSMEGDAWgBRgYawXzS+ocMgl/R85hQMNb6p6aDAPBgNVHRMB
-        Af8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQDD3e+kF4VcrikzqkwcR7EdVhiP
-        FRQxbOZrFoThvLoKzZnp/qNtlJgx0yqrVpdEYOoaZx2btfhlCjstTpzOYHQHECSm
-        MI53J8mkeCfpMsxk7H1PXpvYDSTNzJkqcIrwkhJdAWDPG4ybmOty1GrSUNxMKIuV
-        QZHoA5oITvWAZFvWEq1jSg2JaSdM9EUfR6Eq0NKio40oyFGRe0BrzBxapBK8VQEq
-        U5FRGAKESSh7H3PRjr2I0S3gFc6PvNYC+bQqEhS8M7jyHzQ3E9j0QEXhQI0slOe3
-        NNIFzSOwm3LJvOwaO0/qdLheCNOl8V29GD0XWLtJDyL6/4aUfUBauJM1DYbImuDL
-        77YxkPMCQi5gryWXLyZYcIC2efZttDFKmePySwLJwzHd4d2KfO+GpcDfAuY4Oih8
-        M4orSJDw3cX+6AKeG5XTczlaO7LZC3LfSX4Fm7jzuLBh3JNnaxCPeBx4hf0cGvDn
-        aA7xawaYIuDX5oo7Gwnm7sOdjDXTUJOiXA1YXL8=
+        MIIENzCCAp+gAwIBAgIUVoVmw70784io321cIUO03OtPqvQwDQYJKoZIhvcNAQEL
+        BQAwKzEpMCcGA1UEAwwgSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTIw
+        HhcNMjYxMjI2MTgxMDE4WhcNMjcwMTAyMTgxMDE4WjArMSkwJwYDVQQDDCBJUEEg
+        V2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMjCCAaIwDQYJKoZIhvcNAQEBBQAD
+        ggGPADCCAYoCggGBAL3kqoMJFgbvN/T1hhsQaB1J8dC/wWXaB4nRKNtKiaN0+Mll
+        wSSHjdPUWfDu8Ij5hpyP3xrLHlxBfQs6bUUfUTYsJk8Z/mdbG6X2gLXJ2PaALqyy
+        /vVYicxbWhkqXkkS7Av3d3Ph/LcoYa/Prop6Mg8sWsjRVdQAdqHYhcr+rgVcK8gA
+        AEgfLVNYk1woWf5I3kMlEhKx58U74t4wTDSVsgI366OsuIIB/dLz102Hym45YHob
+        53PNNAQYiaqEcvVoxuOeZSyOe+fw9U2aeGL1jigPTIZlPL4XyjjvbwPC9MGHRORL
+        UI2d2CisAo35IPocs0X4juaWyejqGVAIWmr9D9TIpwek/o0fVD4NRbIDqP/D+W+M
+        TMMuX2Oy6xXektCwgsfDdds0dV4kdZBbugzbUHk/A9esDk/x2pbtuuMFEgwR9Ef0
+        DKYNv305PZIXUCOeQviYcZu6kd5qlwwi5uXYAvHzrrOiLbJvN8tOk0HGUclngtt7
+        Dv74Y1Ko16HzRY5PtwIDAQABo1MwUTAdBgNVHQ4EFgQUgbI0PjRHoYuxF6RPnqZ9
+        LaCc4wcwHwYDVR0jBBgwFoAUgbI0PjRHoYuxF6RPnqZ9LaCc4wcwDwYDVR0TAQH/
+        BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAgRADjoiG4yGxrZpEPOiY54YbtgY2
+        +geZJYRwPMegj7QJ5wRiG1JGLbyWz4gUU8CyQcN2SBuMNRT9Ofn59LXFAEPTBRMG
+        nusknyfu08wB7w+LqZzkSJ5TrZMtohvbaV8oOirQJmWnJxnD8Htkv/yOJredgkNW
+        C+II5ql9kxvvb0xI4fzeFYZHJwEluv+Mk6kbpK7kL3rmli/RDeCIv5RUdPjoukxj
+        OsaviouUovyFZADlVvYeMH/ZbnDSNuzWpQTnPjK8u9+uWm9MszsshZnpGDM89kZr
+        Wyrim711yFTk1lhAP3f1KJypM/mBwa5m3h9fCKsU8XMlGVVdsSa0SdIZVoB9n1ek
+        zaV9rRzfJqw+W9/AF2RHXTKmYmnro/1objVAWU6yorxi6XKMqhLKfB2Aw9KeGcY/
+        6k1fPRhKLY48ZVpizUfiFzHHe6IklOKm70oSBeLITclk65LHVo67QeAiNPKapIXE
+        FELBwiaZeZzqnjqfIz8AuN/Mf4FVZYcBU/G6
         -----END CERTIFICATE-----
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
         test -x "$ssl"
-        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta11-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
-        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta11-private-results.cms"
+        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
+        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms"
         echo 'Encrypted private beta ready; no cleartext artifact uploaded.'
     - name: Upload encrypted private result only
       uses: actions/upload-artifact@v4
       with:
-        name: IPA-Watch-1.4-beta11-private-encrypted-results
-        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta11-private-results.cms
+        name: IPA-Watch-1.4-beta12-private-encrypted-results
+        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta12-private-results.cms
         retention-days: 3
         if-no-files-found: error
