@@ -4381,6 +4381,42 @@ jobs:
         grep -Fq 'ipa-watch-check-source-summary' ios/Sources/WatchView.swift
         grep -Fq 'https://github.com/OpenMinis/OpenMinis' ios/Sources/PublisherShowcases.json
         echo 'Motion feedback and platform selection regressions applied.'
+    - name: Render gallery thumbnails with explicit static mode
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/thumbnail-compile-fix.py" <<'THUMBNAIL_STATIC_FIX'
+        from pathlib import Path
+        p=Path('ios/Sources/WatchView.swift')
+        s=p.read_text()
+        def fix(old,new):
+         global s
+         assert s.count(old)==1,(old[:100],s.count(old))
+         s=s.replace(old,new,1)
+        fix(r'''SnowBackground(lighting: snowLighting)
+                        .environment(\.accessibilityReduceMotion, true)''','''SnowBackground(lighting: snowLighting, stillOnly: true)''')
+        fix(r'''AuroraBackground(palette: auroraPalette)
+                        .environment(\.accessibilityReduceMotion, true)''','''AuroraBackground(palette: auroraPalette, stillOnly: true)''')
+        fix('''private struct SnowBackground: View {
+            let lighting: SnowLighting''','''private struct SnowBackground: View {
+            let lighting: SnowLighting
+            var stillOnly = false''')
+        fix('''TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion || scenePhase != .active)) { timeline in
+                    let phase = reduceMotion ? 0.0''','''TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: stillOnly || reduceMotion || scenePhase != .active)) { timeline in
+                    let phase = (stillOnly || reduceMotion) ? 0.0''')
+        fix('''private struct AuroraBackground: View {
+            let palette: AuroraPalette''','''private struct AuroraBackground: View {
+            let palette: AuroraPalette
+            var stillOnly = false''')
+        fix('''TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || scenePhase != .active)) { timeline in
+                    let phase = reduceMotion ? 0.0''','''TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: stillOnly || reduceMotion || scenePhase != .active)) { timeline in
+                    let phase = (stillOnly || reduceMotion) ? 0.0''')
+        assert '.environment(\\.accessibilityReduceMotion, true)' not in s
+        p.write_text(s)
+        print('Static thumbnail rendering uses explicit stillOnly, preserving actual full-screen motion preference')
+        THUMBNAIL_STATIC_FIX
+        echo 'c60fea4c4d9b2c13b8084a21ebc06c678710c23709e32adb6b32f1833cfdd44e  '"$RUNNER_TEMP/thumbnail-compile-fix.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/thumbnail-compile-fix.py"
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -4659,29 +4695,29 @@ jobs:
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
-        MIIENzCCAp+gAwIBAgIUaHysfkJ3eDQ3Y2KkXfP/B2UKC/MwDQYJKoZIhvcNAQEL
-        BQAwKzEpMCcGA1UEAwwgSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTMw
-        HhcNMjYxMjI2MTkzODEyWhcNMjcwMTAyMTkzODEyWjArMSkwJwYDVQQDDCBJUEEg
-        V2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMzCCAaIwDQYJKoZIhvcNAQEBBQAD
-        ggGPADCCAYoCggGBALIhxD2YUcH11aEidSVIZyYRwHleqi1HViAa1yJfd4cxsNCr
-        7FhbtIQPl4w8kLdf44cZG+QW5UikrQ50XX++T/B70iseKRit+rl819MDxgy0foyb
-        wp1weXm0F4XDB6TwFzlbiXgf9dOHLIlsrbOOQnbPb3+3koit7kO7Rb4IeSq9Gjs4
-        orYxJnMUf1Gerhy7l+0Z3kO/mQSD8b47jbwHcW08TOrFFuZBZQWr+waTj6NATPxd
-        T3bi1FwNkOOh+lYGMy2JbiHhZuAQRHBZX3LrAtb91eanJT14FFcMfODIFsuipPg1
-        KOt693CKeTGjoOgtfiQGG+5ZYU1DMnMp6uqD3zuoqG6uGn53c7qPv4UiYQ/HIvpC
-        LNRO+4HqKRfRK1DK8Um/pvnjGxgfySLlt/z7melf0KSrRJlWHFYeSuZdInYNXqOO
-        IiAWoT6Q78jKHMHSxXqAfN0WtLiiZivjLql8r+2Al7pO0fEC5F4B30zaFK38dIcW
-        jwrMTzrWQEnxppscRQIDAQABo1MwUTAdBgNVHQ4EFgQUYc3DJwuu6PvLcJKXlvZG
-        dwEp9i4wHwYDVR0jBBgwFoAUYc3DJwuu6PvLcJKXlvZGdwEp9i4wDwYDVR0TAQH/
-        BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAY2/UYU0uPDPBUVJ/FylwogrUZnJb
-        KSHBzTPUS/xFwAij15/y2QznM/lKmW/1PAECcsnvKNk4TOETeoO+R4t3gvnx3vpn
-        IV6bxz68Si19hhqfYkCVyZbArArFsnh7kU26sywBqMLXXj02ekQ5B9L+LIuXaZ/d
-        qqs1ckThWxs42qJSq4AxOC4Izh5WKaXdqkulDu3MqPcP2b6gqZuFbfHTlygkkwL0
-        0gMOLO0pJkmbq+7MVesMVsYVQ/AbXFcWoZMgm4DGoIZ/XD6yqHTzXUAySAL0OvKc
-        aiEzHQmEBOfq5uZPY95b4bdHXNSo6LK0AtlM4Z3Y6jmJkpg9KPcsvggliO9uI17A
-        X91umq+Sb7uxQ65ycEbeJpx2Q7SDdHXhV15y5meQLFwdJm6T4wL1na1LZZGekA3W
-        v55fiZkln6aZVV/5Ig//tNFzhlw57LLqlZqt+OHn8VWd6XwSvjHNXyM4LccQGN6y
-        QnIieMtf5V0u264Af0so6eyFZEfqAuYzTxOG
+        MIIEQzCCAqugAwIBAgIUVh8xdnCgo6I4+mVjzw2xiKx4UbkwDQYJKoZIhvcNAQEL
+        BQAwMTEvMC0GA1UEAwwmSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTMg
+        UmV0cnkwHhcNMjYxMjI2MjAyNjM3WhcNMjcwMTAyMjAyNjM3WjAxMS8wLQYDVQQD
+        DCZJUEEgV2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMyBSZXRyeTCCAaIwDQYJ
+        KoZIhvcNAQEBBQADggGPADCCAYoCggGBAPNR727ZjSS5F+lANnB/3JcGvs8Ak1fZ
+        JjhaUdCw4MHc1yI6TqZjl53kEAzSgev8Kh3sxoYmKS5CaJuDvVQQJPc9Q6NX2Er8
+        aHlkuL8NJiJiF79KxaHAguwfpOs0PMp1bE57c+sZ/BtNmLYJhxCRtNNZ0t4AcpSb
+        maoao0mjG95INf9JqTVcEnTT7wpcUuU62OhsMvdd0rFru41PfiZLS2XR4qpPWKBB
+        ivEF14qDPDeEENyXCPVj29bvapKNxo0FouLIcVoKTqsvDX8cSgMGwz/oBz4UehqT
+        7e3zNYRxwo76LmGIWCIsEcYYp476Y9Etuh8n6rZLmZl60poFIKtFRKEiAdzYro1H
+        sPt9n8rUfueMMT1sKWkLHekBYFXHPmGCmhPTgeFaSoqufpyUWW17LBbUMCm18RV1
+        DiFoq4rLGUMFnOgm9Nxh5rS5L98OdXSLellW+y7YGnyCQttUpep2+Y+zuGDFw0N3
+        fIpuj09BUE0ex+HphzJjT0Vs0sbrPqGjJQIDAQABo1MwUTAdBgNVHQ4EFgQU8ZiY
+        XZlF8ohBw0MgZemnYGtZiVMwHwYDVR0jBBgwFoAU8ZiYXZlF8ohBw0MgZemnYGtZ
+        iVMwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAc10PBbrLDbXC
+        4YMPYqMPYQ1a4EcGADbi1PuUnEW9t3nC74m7tDexEaz2Dki0XhYTujPg3OTBnB4Q
+        wLfEsUbaoPeWitcO73upDbIWwlpm2vzqYdxeBuuLN2rwW5A3qZuO9NXcdiYtpczz
+        /9DWa5YkKE/aOHlLZD+ho7r/r+LnHWga23RVq4dFLbk8h5lqUv+jV6xzzEo7Fnwz
+        aSJVz5hCUAtXXBUJ/0j8Avx+TyPKdsNVHYo3D/qrxKAaUxeqE3JSdxdOTmvidF/3
+        EQ6n325JaQ2UJiHN6bGBeLPAdLLf94lpSiKfMbcBawqJka/9/r24+PgWTCoo/YoH
+        GqA/kQGgitptA1YrkM63Y/BgrCM5IK45d5vEWub9M+wnOAIbD071VfZ/UuCIT/Ug
+        3zPAGUZy4pqx7t0EwYnmI4gcv0F5hKzn7U8KNFzWB66aWmVR192VkDt8bBETAZsA
+        14ZLD5RHMq63Eq+QvG+4G+RnuTUTEEtQ6JOqjLJ4T/2QOgOEP9iG
         -----END CERTIFICATE-----
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
