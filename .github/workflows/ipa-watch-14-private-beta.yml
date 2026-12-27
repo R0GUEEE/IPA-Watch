@@ -4494,6 +4494,50 @@ jobs:
         p.write_text(s)
         print('PASS: removed both radar panels and all radar-only views; real progress, report, failure reasons, and check execution preserved.')
         REMOVE_RADAR
+    - name: Stabilize real app-detail navigation after radar removal
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'RADAR_FREE_ACCESSIBILITY_TEST'
+        from pathlib import Path
+        p=Path('ios/UITests/IPAWatchUITests.swift')
+        s=p.read_text()
+        a=s.index('    func testUnverifiedBuildsListNamesAndOpensDetails()')
+        b=s.index('\n    }',a)
+        old=s[a:b]
+        target='        reveal(first, in: app)'
+        assert old.count(target)==1
+        assert 'XCTAssertEqual(upToDate.label, "Up to date: 2")' in old
+        assert 'XCTAssertFalse(app.buttons["ipa-watch-check-build-unverified"].exists)' in old
+        assert 'XCTAssertEqual(first.label, "Resume 1")' in old
+        assert '        first.tap()' in old and 'ipa-watch-details-version' in old
+        new='''        // A full swipe can skip the first app after removing the radar.
+                // Move in short, controlled increments and correct direction when
+                // the real accessibility element is above the visible viewport.
+                let viewport = app.frame
+                let upper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.43))
+                let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.70))
+                for attempt in 0..<16 {
+                    if first.waitForExistence(timeout: 1) && first.isHittable { break }
+                    let frame = first.exists ? first.frame : .zero
+                    let scrollBack = frame.height > 0
+                        ? frame.midY < viewport.midY
+                        : attempt >= 8
+                    if scrollBack {
+                        upper.press(forDuration: 0.08, thenDragTo: lower,
+                                    withVelocity: .slow, thenHoldForDuration: 0.12)
+                    } else {
+                        lower.press(forDuration: 0.08, thenDragTo: upper,
+                                    withVelocity: .slow, thenHoldForDuration: 0.12)
+                    }
+                }
+                XCTAssertTrue(first.exists && first.isHittable, "Could not reach Resume 1 after short bidirectional scrolls")'''
+        fixed=old.replace(target,new,1)
+        assert fixed.count('        first.tap()')==1
+        assert fixed.count('XCTAssertEqual(first.label, "Resume 1")')==1
+        p.write_text(s[:a]+fixed+s[b:])
+        print('PASS: real summary assertions and real detail tap retained; short bidirectional accessibility scroll replaces single-direction full swipes.')
+        RADAR_FREE_ACCESSIBILITY_TEST
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
