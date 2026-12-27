@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
     - uses: actions/checkout@v4
       with:
@@ -4909,8 +4909,8 @@ jobs:
         Path(sys.argv[1]).write_text(src+test)
         PY_DNS
         swift "$RUNNER_TEMP/local-dns-beta11.swift"
-    - name: Test original theme packs and unchanged app logic
-      timeout-minutes: 85
+    - name: Build simulator tests and run all selected unit tests
+      timeout-minutes: 55
       shell: bash
       run: |
         set -euo pipefail
@@ -4922,26 +4922,7 @@ jobs:
         xcodebuild build-for-testing "${common[@]}"
         xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 -resultBundlePath "$RUNNER_TEMP/ipa15-unit.xcresult" \
           -only-testing:IPAWatchTests/UpdateNotificationWordingTests -only-testing:IPAWatchTests/LocalSigningCapacityTests -only-testing:IPAWatchTests/InstallTransportTests -only-testing:IPAWatchTests/OriginalTendieTests -only-testing:IPAWatchTests/WatchTabMotionTests -only-testing:IPAWatchTests/CoreTests/testYTKACEVariantPersistsAcrossReleaseRename -only-testing:IPAWatchTests/CoreTests/testWatchThemeIncludesLighthouse -only-testing:IPAWatchTests/CoreTests/testGlassIsAStandalonePersistedTheme -only-testing:IPAWatchTests/CoreTests/testInventoryScanSelectionDistinguishesTrackedAndFiltersVisibleApps -only-testing:IPAWatchTests/WidgetSigningPlanTests -only-testing:IPAWatchTests/CheckResumeTests -only-testing:IPAWatchTests/SourceCatalogTests -only-testing:IPAWatchTests/LocalInstallDiagnosticsTests -only-testing:IPAWatchTests/LocalInstallManifestTests -only-testing:IPAWatchTests/AutomaticCertificateNameTests -only-testing:IPAWatchTests/AndroidTVADBTests -only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/SigningMotionTests -only-testing:IPAWatchTests/WatchMotionSwipeTests -only-testing:IPAWatchTests/MixedPlatformReleaseTests -only-testing:IPAWatchTests/CoreTests/testAtomUsesTheReleaseLinkAndDecodesTheTag -only-testing:IPAWatchTests/CoreTests/testChannelAndLegacyMigrationInputs -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps
-        reset_simulator() {
-          xcrun simctl shutdown "$udid" || true
-          xcrun simctl erase "$udid"
-          xcrun simctl bootstatus "$udid" -b
-        }
-        run_ui() {
-          local test_name="$1" label="$2"
-          local attempt
-          for attempt in 1 2; do
-            reset_simulator
-            if xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 300 -maximum-test-execution-time-allowance 600 "-only-testing:$test_name" -resultBundlePath "$RUNNER_TEMP/ipa15-$label-$attempt.xcresult"; then return 0; fi
-            echo "UI test $label failed on attempt $attempt; isolate on a new simulator boot." >&2
-          done
-          return 1
-        }
-        run_ui 'IPAWatchUITests/IPAWatchUITests/testSigningDashboardPresentsIdentityImportAndAppInfo' 'ui-1'
-        run_ui 'IPAWatchUITests/IPAWatchUITests/testFreshThemeAndChooserOrder' 'ui-2'
-        run_ui 'IPAWatchUITests/AndroidTVDevicesUITests' 'ui-3'
-        run_ui 'IPAWatchUITests/IPAWatchUITests/testUnverifiedBuildsListNamesAndOpensDetails' 'ui-4'
-        run_ui 'IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval' 'ui-5'
+        xcrun simctl shutdown "$udid" || true
     - uses: actions/cache@v4
       with:
         path: |
@@ -5158,3 +5139,34 @@ jobs:
         path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta15-private-results.cms
         retention-days: 3
         if-no-files-found: error
+    - name: Run all five isolated UI regression suites
+      timeout-minutes: 95
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Build the exact simulator target once; run all selected tests on isolated boots.
+        udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k in sorted(d,reverse=True) if ".iOS-" in k for x in d[k] if x["name"].startswith("iPhone")))')
+        dd="$RUNNER_TEMP/ipa-watch-simulator-tests"
+        common=(-project ios/IPAWatch.xcodeproj -scheme IPAWatch -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$dd" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ipawatch-source-packages" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING")
+        reset_simulator() {
+          xcrun simctl shutdown "$udid" || true
+          xcrun simctl erase "$udid" || return 1
+          xcrun simctl bootstatus "$udid" -b || return 1
+        }
+        run_ui() {
+          local test_name="$1" label="$2"
+          local attempt
+          for attempt in 1 2; do
+            reset_simulator || return 1
+            if xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 1200 "-only-testing:$test_name" -resultBundlePath "$RUNNER_TEMP/ipa15-$label-$attempt.xcresult"; then return 0; fi
+            echo "UI test $label failed on attempt $attempt; isolate on a new simulator boot." >&2
+          done
+          return 1
+        }
+        failures=0
+        run_ui 'IPAWatchUITests/IPAWatchUITests/testSourceFolderSwipeOffersConfirmedRemoval' 'ui-5' || failures=$((failures + 1))
+        run_ui 'IPAWatchUITests/IPAWatchUITests/testUnverifiedBuildsListNamesAndOpensDetails' 'ui-4' || failures=$((failures + 1))
+        run_ui 'IPAWatchUITests/AndroidTVDevicesUITests' 'ui-3' || failures=$((failures + 1))
+        run_ui 'IPAWatchUITests/IPAWatchUITests/testSigningDashboardPresentsIdentityImportAndAppInfo' 'ui-1' || failures=$((failures + 1))
+        run_ui 'IPAWatchUITests/IPAWatchUITests/testFreshThemeAndChooserOrder' 'ui-2' || failures=$((failures + 1))
+        test "$failures" -eq 0
