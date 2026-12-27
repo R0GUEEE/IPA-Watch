@@ -4461,6 +4461,39 @@ jobs:
         p.write_text(s)
         print('Finished radar shrinks and hides rolling names; UI test scrolls to real summary and opens version details')
         CHECK_SUMMARY_UI_FIX
+    - name: Restore lightweight Check All without radar
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'REMOVE_RADAR'
+        from pathlib import Path
+        p=Path('ios/Sources/WatchView.swift')
+        s=p.read_text()
+        old=s
+        def remove_exact(block):
+            global s
+            assert s.count(block)==1, (block,s.count(block))
+            s=s.replace(block,'',1)
+        def remove_section(first,last):
+            global s
+            assert s.count(first)==1 and s.count(last)==1
+            a=s.index(first)
+            b=s.index(last,a)
+            s=s[:a]+s[b:]
+        remove_exact('                if progress.overallTotal > 0 {\n                    checkRadar(progress)\n                }\n')
+        remove_exact('                if !progress.checkedIDs.isEmpty {\n                    checkRadar(progress)\n                }\n')
+        remove_section("    // The latest real completions, in the store's order. A bounded lookup",
+                       '    @ViewBuilder\n    private var checkActivity: some View {')
+        remove_section('// A static, bounded group of app markers over a separate, lightweight sweep.',
+                       'private struct ActivitySheet: UIViewControllerRepresentable {')
+        assert 'IPACheckRadar' not in s and 'checkRadar(' not in s
+        for marker in ('ipa-watch-check-progress','ipa-watch-check-summary','ipa-watch-check-up-to-date',
+                       'ipa-watch-check-errors','ipa-watch-check-information','let completed = await store.checkAll()'):
+            assert s.count(marker)==old.count(marker)>0, marker
+        assert s.count('ProgressView(value: Double(progress.overallCompleted)')==old.count('ProgressView(value: Double(progress.overallCompleted)')>0
+        p.write_text(s)
+        print('PASS: removed both radar panels and all radar-only views; real progress, report, failure reasons, and check execution preserved.')
+        REMOVE_RADAR
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -4586,7 +4619,7 @@ jobs:
         test -s "$archive"
         xcodebuild build -project ios/IPAWatch.xcodeproj -scheme IPAWatch \
           -configuration Release -destination 'generic/platform=iOS' \
-          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=13 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
+          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=14 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
           SWIFT_OBJC_BRIDGING_HEADER="$library/ffi/idevice.h" \
           OTHER_LDFLAGS="$archive -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation"
         app="$build_dir/Build/Products/Release-iphoneos/IPAWatch.app"
@@ -4614,7 +4647,7 @@ jobs:
         grep -Fq 'direct-scan-loading' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: direct-scan-loading' >&2; exit 1; }
         grep -Fq 'https://www.reddit.com/user/3ameral3otaibi/' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: https://www.reddit.com/user/3ameral3otaibi/' >&2; exit 1; }
         test ! -d "$app/PlugIns/InventoryTunnelProbe.appex"
-        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 13
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 14
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 1.4
 
         plist="$app/Info.plist"
@@ -4714,12 +4747,12 @@ jobs:
         import sys
         source=Path('beta-overlay/.github/validation/package-release-138.py').read_text()
         assert 'CFBundleShortVersionString"]=="1.3.8"' in source
-        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="13"'))
+        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="14"'))
         PY_PACKAGE
         stage="$RUNNER_TEMP/ipa14-private"
         mkdir -p "$stage" "$RUNNER_TEMP/ipa14-encrypted"
-        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta13-unsigned.ipa"
-        python3 - "$stage/IPA-Watch-1.4-beta13-unsigned.ipa" <<'PY_BACKGROUND'
+        python3 "$RUNNER_TEMP/package-14.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta14-unsigned.ipa"
+        python3 - "$stage/IPA-Watch-1.4-beta14-unsigned.ipa" <<'PY_BACKGROUND'
         import plistlib, sys
         from zipfile import ZipFile
         with ZipFile(sys.argv[1]) as z:
@@ -4735,44 +4768,44 @@ jobs:
                     assert q[key], (lang,key)
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
-        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta13-unsigned.ipa > SHA256SUMS.txt)
+        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta14-unsigned.ipa > SHA256SUMS.txt)
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
-        MIIEQzCCAqugAwIBAgIUVh8xdnCgo6I4+mVjzw2xiKx4UbkwDQYJKoZIhvcNAQEL
-        BQAwMTEvMC0GA1UEAwwmSVBBIFdhdGNoIFByaXZhdGUgTW90aW9uIEJldGEgMTMg
-        UmV0cnkwHhcNMjYxMjI2MjAyNjM3WhcNMjcwMTAyMjAyNjM3WjAxMS8wLQYDVQQD
-        DCZJUEEgV2F0Y2ggUHJpdmF0ZSBNb3Rpb24gQmV0YSAxMyBSZXRyeTCCAaIwDQYJ
-        KoZIhvcNAQEBBQADggGPADCCAYoCggGBAPNR727ZjSS5F+lANnB/3JcGvs8Ak1fZ
-        JjhaUdCw4MHc1yI6TqZjl53kEAzSgev8Kh3sxoYmKS5CaJuDvVQQJPc9Q6NX2Er8
-        aHlkuL8NJiJiF79KxaHAguwfpOs0PMp1bE57c+sZ/BtNmLYJhxCRtNNZ0t4AcpSb
-        maoao0mjG95INf9JqTVcEnTT7wpcUuU62OhsMvdd0rFru41PfiZLS2XR4qpPWKBB
-        ivEF14qDPDeEENyXCPVj29bvapKNxo0FouLIcVoKTqsvDX8cSgMGwz/oBz4UehqT
-        7e3zNYRxwo76LmGIWCIsEcYYp476Y9Etuh8n6rZLmZl60poFIKtFRKEiAdzYro1H
-        sPt9n8rUfueMMT1sKWkLHekBYFXHPmGCmhPTgeFaSoqufpyUWW17LBbUMCm18RV1
-        DiFoq4rLGUMFnOgm9Nxh5rS5L98OdXSLellW+y7YGnyCQttUpep2+Y+zuGDFw0N3
-        fIpuj09BUE0ex+HphzJjT0Vs0sbrPqGjJQIDAQABo1MwUTAdBgNVHQ4EFgQU8ZiY
-        XZlF8ohBw0MgZemnYGtZiVMwHwYDVR0jBBgwFoAU8ZiYXZlF8ohBw0MgZemnYGtZ
-        iVMwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAc10PBbrLDbXC
-        4YMPYqMPYQ1a4EcGADbi1PuUnEW9t3nC74m7tDexEaz2Dki0XhYTujPg3OTBnB4Q
-        wLfEsUbaoPeWitcO73upDbIWwlpm2vzqYdxeBuuLN2rwW5A3qZuO9NXcdiYtpczz
-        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
+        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
         -----END CERTIFICATE-----
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
         test -x "$ssl"
-        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
-        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms"
+        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta14-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
+        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta14-private-results.cms"
         echo 'Encrypted private beta ready; no cleartext artifact uploaded.'
     - name: Upload encrypted private result only
       uses: actions/upload-artifact@v4
       with:
-        name: IPA-Watch-1.4-beta13-private-encrypted-results
-        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta13-private-results.cms
+        name: IPA-Watch-1.4-beta14-private-encrypted-results
+        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta14-private-results.cms
         retention-days: 3
         if-no-files-found: error
