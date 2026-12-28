@@ -354,6 +354,51 @@ jobs:
         test -s ios/Vendor/AppleTVPairing.patch
         test -s ios/Sources/AndroidTVAPKPicker.swift
         test -s ios/Sources/AndroidTVMediaPicker.swift
+    - name: Repair Record confirmation and verify cancellation path
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - "$RUNNER_TEMP/ipa18-recording-ui-fix.patch" <<'PY_RECORD'
+        import base64, hashlib, pathlib, sys
+        data=base64.b64decode("""
+        LS0tIGEvaW9zL1NvdXJjZXMvQW5kcm9pZFRWUmVjb3JkaW5nU2NyZWVuLnN3aWZ0CisrKyBiL2lvcy9Tb3VyY2VzL0FuZHJvaWRU
+        VlJlY29yZGluZ1NjcmVlbi5zd2lmdApAQCAtMzIsNyArMzIsNyBAQAogICAgICAgICAgICAgLnRpbnQoYWNjZW50KQogICAgICAg
+        ICAgICAgLnRhc2sgeyBtb2RlbC5yZWZyZXNoUmVjb3JkaW5ncygpIH0KICAgICAgICAgICAgIC5xdWlja0xvb2tQcmV2aWV3KCRw
+        cmV2aWV3KQotICAgICAgICAgICAgLmNvbmZpcm1hdGlvbkRpYWxvZygiU3RhcnQgcmVjb3JkaW5nIHRoZSBjb25uZWN0ZWQgVFY/
+        IiwgaXNQcmVzZW50ZWQ6ICRjb25maXJtUmVjb3JkLCB0aXRsZVZpc2liaWxpdHk6IC52aXNpYmxlKSB7CisgICAgICAgICAgICAu
+        YWxlcnQoIlN0YXJ0IHJlY29yZGluZyB0aGUgY29ubmVjdGVkIFRWPyIsIGlzUHJlc2VudGVkOiAkY29uZmlybVJlY29yZCkgewog
+        ICAgICAgICAgICAgICAgIEJ1dHRvbigiU3RhcnQgcmVjb3JkaW5nIikgewogICAgICAgICAgICAgICAgICAgICBpZiBsZXQgY29u
+        bmVjdGlvbiA9IHNlbGVjdGVkQ29ubmVjdGlvbiwgbGV0IGNvbmZpcm1lZER1cmF0aW9uIHsKICAgICAgICAgICAgICAgICAgICAg
+        ICAgIG1vZGVsLnJlY29yZChjb25maXJtZWREdXJhdGlvbiwgY29ubmVjdGlvbjogY29ubmVjdGlvbikKLS0tIGEvaW9zL1VJVGVz
+        dHMvQW5kcm9pZFRWRGV2aWNlc1VJVGVzdHMuc3dpZnQKKysrIGIvaW9zL1VJVGVzdHMvQW5kcm9pZFRWRGV2aWNlc1VJVGVzdHMu
+        c3dpZnQKQEAgLTU5LDEyICs1OSwyNiBAQAogICAgICAgICBYQ1RBc3NlcnRUcnVlKGR1cmF0aW9uLmJ1dHRvbnNbIjE6MDAiXS5l
+        eGlzdHMpCiAgICAgICAgIGR1cmF0aW9uLmJ1dHRvbnNbIjA6MTUiXS50YXAoKQogICAgICAgICBsZXQgc3RhcnQgPSBhcHAuYnV0
+        dG9uc1siYW5kcm9pZC10di1yZWNvcmQtc3RhcnQiXQotICAgICAgICBYQ1RBc3NlcnRUcnVlKHN0YXJ0LmV4aXN0cykKKyAgICAg
+        ICAgWENUQXNzZXJ0VHJ1ZShzdGFydC53YWl0Rm9yRXhpc3RlbmNlKHRpbWVvdXQ6IDE1KSkKKyAgICAgICAgWENUQXNzZXJ0VHJ1
+        ZShzdGFydC5pc0VuYWJsZWQpCiAgICAgICAgIHN0YXJ0LnRhcCgpCiAgICAgICAgIC8vIE5ldmVyIHNlbmQgYSByZWFsIHNjcmVl
+        bnJlY29yZCBmcm9tIHRoZSBVSSBmaXh0dXJlOiBjYW5jZWwgdGhlIGV4cGxpY2l0IHByb21wdC4KLSAgICAgICAgbGV0IGNhbmNl
+        bCA9IGFwcC5idXR0b25zWyJDYW5jZWwiXS5maXJzdE1hdGNoCi0gICAgICAgIFhDVEFzc2VydFRydWUoY2FuY2VsLndhaXRGb3JF
+        eGlzdGVuY2UodGltZW91dDogNSkpOyBjYW5jZWwudGFwKCkKLSAgICAgICAgWENUQXNzZXJ0VHJ1ZShzdGFydC53YWl0Rm9yRXhp
+        c3RlbmNlKHRpbWVvdXQ6IDUpKQorICAgICAgICBsZXQgcHJvbXB0ID0gYXBwLmFsZXJ0cy5maXJzdE1hdGNoCisgICAgICAgIGd1
+        YXJkIHByb21wdC53YWl0Rm9yRXhpc3RlbmNlKHRpbWVvdXQ6IDE1KSBlbHNlIHsKKyAgICAgICAgICAgIFhDVEZhaWwoIlJlY29y
+        ZGluZyBjb25maXJtYXRpb24gYWxlcnQgd2FzIG5vdCBzaG93biIpOyByZXR1cm4KKyAgICAgICAgfQorICAgICAgICBYQ1RBc3Nl
+        cnRUcnVlKHByb21wdC5zdGF0aWNUZXh0c1siU3RhcnQgcmVjb3JkaW5nIHRoZSBjb25uZWN0ZWQgVFY/Il0uZXhpc3RzKQorICAg
+        ICAgICBYQ1RBc3NlcnRUcnVlKHByb21wdC5idXR0b25zWyJTdGFydCByZWNvcmRpbmciXS5leGlzdHMpCisgICAgICAgIGxldCBj
+        YW5jZWwgPSBwcm9tcHQuYnV0dG9uc1siQ2FuY2VsIl0KKyAgICAgICAgZ3VhcmQgY2FuY2VsLndhaXRGb3JFeGlzdGVuY2UodGlt
+        ZW91dDogMTUpIGVsc2UgeworICAgICAgICAgICAgWENURmFpbCgiUmVjb3JkaW5nIGNvbmZpcm1hdGlvbiBoYXMgbm8gQ2FuY2Vs
+        IGFjdGlvbiIpOyByZXR1cm4KKyAgICAgICAgfQorICAgICAgICBjYW5jZWwudGFwKCkKKyAgICAgICAgWENUQXNzZXJ0VHJ1ZShz
+        dGFydC53YWl0Rm9yRXhpc3RlbmNlKHRpbWVvdXQ6IDE1KSkKKyAgICAgICAgWENUQXNzZXJ0VHJ1ZShzdGFydC5pc0VuYWJsZWQp
+        CisgICAgICAgIFhDVEFzc2VydEZhbHNlKHByb21wdC5leGlzdHMpCisgICAgICAgIFhDVEFzc2VydFRydWUoYXBwLnN0YXRpY1Rl
+        eHRzWyJDaG9vc2UgYSBkdXJhdGlvbiBhbmQgc3RhcnQgcmVjb3JkaW5nLiJdLndhaXRGb3JFeGlzdGVuY2UodGltZW91dDogMTUp
+        KQorICAgICAgICBYQ1RBc3NlcnRGYWxzZShhcHAuc3RhdGljVGV4dHNbIldhaXRpbmcgZm9yIFRWIHJlY29yZGluZyBjb25maXJt
+        YXRpb24uIl0uZXhpc3RzKQogICAgIH0KIAogICAgIGZ1bmMgdGVzdEZ1bGxTY3JlZW5SZW1vdGVBbmRTZXNzaW9uU3Vydml2ZXNU
+        YWJTd2l0Y2goKSB7Cg==
+        """)
+        assert hashlib.sha256(data).hexdigest()=="6b90d802e9048959d74968942833a487024ba75934b92adc17ccaff36db3a22d"
+        pathlib.Path(sys.argv[1]).write_bytes(data)
+        PY_RECORD
+        git apply --check "$RUNNER_TEMP/ipa18-recording-ui-fix.patch"
+        git apply "$RUNNER_TEMP/ipa18-recording-ui-fix.patch"
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -463,7 +508,49 @@ jobs:
         xcodebuild build-for-testing "${common[@]}"
         xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 1200 -resultBundlePath "$RUNNER_TEMP/ipa15-unit.xcresult" \
           -only-testing:IPAWatchTests/UpdateNotificationWordingTests -only-testing:IPAWatchTests/LocalSigningCapacityTests -only-testing:IPAWatchTests/InstallTransportTests -only-testing:IPAWatchTests/OriginalTendieTests -only-testing:IPAWatchTests/WatchTabMotionTests -only-testing:IPAWatchTests/CoreTests/testYTKACEVariantPersistsAcrossReleaseRename -only-testing:IPAWatchTests/CoreTests/testWatchThemeIncludesLighthouse -only-testing:IPAWatchTests/CoreTests/testGlassIsAStandalonePersistedTheme -only-testing:IPAWatchTests/CoreTests/testInventoryScanSelectionDistinguishesTrackedAndFiltersVisibleApps -only-testing:IPAWatchTests/WidgetSigningPlanTests -only-testing:IPAWatchTests/CheckResumeTests -only-testing:IPAWatchTests/SourceCatalogTests -only-testing:IPAWatchTests/LocalInstallDiagnosticsTests -only-testing:IPAWatchTests/LocalInstallManifestTests -only-testing:IPAWatchTests/AutomaticCertificateNameTests -only-testing:IPAWatchTests/AndroidTVADBTests -only-testing:IPAWatchTests/AndroidTVAPKPickerTests -only-testing:IPAWatchTests/AppleTVPairingTests -only-testing:IPAWatchTests/AndroidTVAppManagementTests -only-testing:IPAWatchTests/AndroidTVLaunchersTests -only-testing:IPAWatchTests/AndroidTVArtworkTests -only-testing:IPAWatchTests/LocalInstallReceiptTests -only-testing:IPAWatchTests/LighthouseAudioPolicyTests -only-testing:IPAWatchTests/LocalSigningSignatureMetadataTests -only-testing:IPAWatchTests/LocalInstallDNSRetryTests -only-testing:IPAWatchTests/IPAUserFilesTests -only-testing:IPAWatchTests/TVOSDownloadTests -only-testing:IPAWatchTests/SigningMotionTests -only-testing:IPAWatchTests/WatchMotionSwipeTests -only-testing:IPAWatchTests/MixedPlatformReleaseTests -only-testing:IPAWatchTests/CoreTests/testAtomUsesTheReleaseLinkAndDecodesTheTag -only-testing:IPAWatchTests/CoreTests/testChannelAndLegacyMigrationInputs -only-testing:IPAWatchTests/WebsiteTests -only-testing:IPAWatchTests/CoreTests/testStableAssetReuseRequiresExactVerifiedGitHubIdentity -only-testing:IPAWatchTests/CoreTests/testContinuedCheckRequiresActualPermittedBundleNamespace -only-testing:IPAWatchTests/CoreTests/testCatalogVariantsAndRemovalKeepTrackedApps
+    - name: Run Devices and signing UI regression suites
+      timeout-minutes: 75
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Build the exact simulator target once; run all selected tests on isolated boots.
+        udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k in sorted(d,reverse=True) if ".iOS-" in k for x in d[k] if x["name"].startswith("iPhone")))')
+        dd="$RUNNER_TEMP/ipa-watch-simulator-tests"
+        common=(-project ios/IPAWatch.xcodeproj -scheme IPAWatch -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$dd" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ipawatch-source-packages" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING")
+        # Reuse the simulator fully booted for the just-finished unit tests.
+        # Erasing it repeatedly caused Accessibility initialization timeouts.
+        warm_simulator() {
+          xcrun simctl bootstatus "$udid" -b || return 1
+          xcrun simctl launch "$udid" com.apple.Preferences || return 1
+          xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/ipa18-simulator-ready.png" || return 1
+          sleep 30
+          xcrun simctl terminate "$udid" com.apple.Preferences || true
+          xcrun simctl spawn "$udid" launchctl list | grep -i 'springboard' || true
+        }
+        run_ui() {
+          local test_name="$1" label="$2"
+          local attempt log
+          for attempt in 1 2; do
+            warm_simulator || return 1
+            log="$RUNNER_TEMP/ipa18-$label-$attempt.log"
+            if xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 1200 "-only-testing:$test_name" -resultBundlePath "$RUNNER_TEMP/ipa18-$label-$attempt.xcresult" 2>&1 | tee "$log"; then
+              return 0
+            fi
+            # Retry ONLY the observed infrastructure startup error (not an app assertion).
+            if ! grep -q 'Timed out waiting for AX loaded notification' "$log"; then return 1; fi
+            echo "UI runner accessibility initialization timed out ($label attempt $attempt)." >&2
+            if [ "$attempt" -eq 1 ]; then
+              xcrun simctl shutdown "$udid" || true
+              xcrun simctl bootstatus "$udid" -b || return 1
+            fi
+          done
+          return 1
+        }
+        failures=0
+        run_ui 'IPAWatchUITests/AndroidTVDevicesUITests' 'devices' || failures=$((failures + 1))
+        run_ui 'IPAWatchUITests/IPAWatchUITests/testSigningDashboardPresentsIdentityImportAndAppInfo' 'signing' || failures=$((failures + 1))
         xcrun simctl shutdown "$udid" || true
+        test "$failures" -eq 0
     - uses: actions/cache@v4
       with:
         path: |
@@ -707,31 +794,3 @@ jobs:
         path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta18-private-results.cms
         retention-days: 3
         if-no-files-found: error
-    - name: Run Devices and signing UI regression suites
-      timeout-minutes: 75
-      shell: bash
-      run: |
-        set -euo pipefail
-        # Build the exact simulator target once; run all selected tests on isolated boots.
-        udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k in sorted(d,reverse=True) if ".iOS-" in k for x in d[k] if x["name"].startswith("iPhone")))')
-        dd="$RUNNER_TEMP/ipa-watch-simulator-tests"
-        common=(-project ios/IPAWatch.xcodeproj -scheme IPAWatch -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$dd" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ipawatch-source-packages" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING")
-        reset_simulator() {
-          xcrun simctl shutdown "$udid" || true
-          xcrun simctl erase "$udid" || return 1
-          xcrun simctl bootstatus "$udid" -b || return 1
-        }
-        run_ui() {
-          local test_name="$1" label="$2"
-          local attempt
-          for attempt in 1 2; do
-            reset_simulator || return 1
-            if xcodebuild test-without-building "${common[@]}" -skipPackageUpdates -disableAutomaticPackageResolution -test-timeouts-enabled YES -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 1200 "-only-testing:$test_name" -resultBundlePath "$RUNNER_TEMP/ipa15-$label-$attempt.xcresult"; then return 0; fi
-            echo "UI test $label failed on attempt $attempt; isolate on a new simulator boot." >&2
-          done
-          return 1
-        }
-        failures=0
-        run_ui 'IPAWatchUITests/AndroidTVDevicesUITests' 'ui-3' || failures=$((failures + 1))
-        run_ui 'IPAWatchUITests/IPAWatchUITests/testSigningDashboardPresentsIdentityImportAndAppInfo' 'ui-1' || failures=$((failures + 1))
-        test "$failures" -eq 0
