@@ -5402,6 +5402,36 @@ jobs:
         assert '"Feather"' in s
         print("Featured count 10; retained Minis and KeyReach")
         FEATURED
+    - name: Simplify artwork fixture expressions for Swift type checker
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - "$RUNNER_TEMP/ipa16-fixture-fix.patch" <<'FIXTURE_PATCH'
+        import base64,gzip,pathlib,sys,hashlib
+        raw=gzip.decompress(base64.b64decode('''
+        H4sIAAAAAAACA61XS2/jNhC+51dMgxawKtrWI5sYbp0mix66l16y7SUwAtqiEjWOJEh0nGCR/14OHyIpy062KA82X/P6ZjgzGo/H
+        QKdF1U6/spa30+sya6oi+/r3dcN3VfModyftrsj5SRiGsPrg3asrGJ+TGYTnJE7h6uoEcNRN8Uw5g3xbrmHDRnfwTDdbNocvJSdw
+        B7si4w9yFcD4En6nnMI3RYoD16NRNJn8Ki8Gkydawzf4S9yfjXgjmFJelPdf8j8Zy1g2V9zh8hJGM/gZfoyCAN4Cxe/tJNzT6J+q
+        KFkmtKppw9s53KLApatKaFR5pg00rN1uOCyUXoE9zKtGsoCiVKyEkuryhNY1K7MR7gZGBxwN49um1LfU9tsAZuuHbfkoFOSvtUHt
+        gdGMNXOlodGFwKrKXtWmq//YyBPgIw8CSQAhroSrNKvJutoi40MnYonMzbWzoDvXJ9YqDeitI40cEkY+JMvYqwxcds7ch6quqo1A
+        quWNCAl05o2cLQcjC91Z5XnLhK8cDF85s2sZ0/EFuYAwScSvCWoz1O1QX28nW57Pgl/UtvF7FFiaNzvdPRQbpm8qu3+CM/hhAZGI
+        nB4DQed4kRvoFwifNtZzjdiOnOlLHDnLBAHXhg9SWV96shzH7skkHTHxJJLDAi3J0gFIvwkV87GNdDcC5p3bQgXUkYh4omWRixwl
+        H/j6kd6LJ6SCwo0J9HLyiaQphGlE0rM9PzvjdENXbHNK4LRYVyX+r2hZsuZ0aUkQt7LK2B+On2LXIbkeEu6OTGpMOW+EtmXbZciS
+        Ptl06WQBN5MOPnj96MvWikZedoXMYLGAFH7TeXMOvnIQ+uw0y5lNFcKFscPOriRDP556+UEpRly9yMfUIj7PvmakU4y4ehFPreXw
+        u5ROaLlI1qMe9OiZwQrRA5wDe+HK6X0w912QRBZKMx+EXErv5+no8NRn4r2r6CWKo8Q+Lhuq5oGhAaEyeNKwbLtmI5Mgw6DnUGuw
+        49qeu/ZcrEx1p8MePQYB6Wwdmi17av4nBLRFUnBwJF4wTTvRMlhvcDjS02PS3wkdT5PxoIWpYSVrok7YyEaFtoDoVmYaV4xIUamC
+        rh+Diig1RGcEPsnr0ctFLmwRQyBvjs79o8Q5uvCP4gFRCGWKiqrS16tGJp/foEIi5D5kjc9CVNVNgV1jVV6jXwWX/92qgxJ9vYV+
+        fW2Cvf6w50/zyDy/Eh8YsieSaFyJhnUZHCmanK5EsA0GMZojM6iE7fQzE58D1RPgZwCWQtHLTrOG7pDBlD/fqdI4qct7c/pU1KKD
+        n2LtlNtLvyET23lxb/qvhtVMtvci/xOQD38OycwJf3Vf5Kh6Q9fsZrtqaHnP5PeCcMyuwE8L2YL0ns0BuvhMEMbnDmWq0lNwuAGL
+        bcmLvKlJx6mb7cW/lm2a3TjR52r//e4r7mpZ5M508kudHHtIGNHbbglE9Fkp4sltf8H9vCnw2waRTfs1z9CFi/3mwEwL2Qp8mCy2
+        4MUeh/AABweg2UBNKHTJ/17yuEM19hkNZWD0mGpebKZPooNtrN+mY9iZeWpiQmvYS2HfIcOtyV1kKFHESiJG0DLohYTumrtO9ti7
+        dL90PLp33yfmzt4LRTs1E9/UyJrqCTEWIzjByb9bXURU5RAAAA==
+        '''))
+        assert hashlib.sha256(raw).hexdigest()=="c7ddcf77f12659367768b120b3675cb8f33788ca0a19d6dd78e31f5b3f1f04f2"
+        pathlib.Path(sys.argv[1]).write_bytes(raw)
+        FIXTURE_PATCH
+        git apply --check "$RUNNER_TEMP/ipa16-fixture-fix.patch"
+        git apply "$RUNNER_TEMP/ipa16-fixture-fix.patch"
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
