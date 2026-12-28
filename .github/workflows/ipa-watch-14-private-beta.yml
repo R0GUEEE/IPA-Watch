@@ -5432,6 +5432,53 @@ jobs:
         FIXTURE_PATCH
         git apply --check "$RUNNER_TEMP/ipa16-fixture-fix.patch"
         git apply "$RUNNER_TEMP/ipa16-fixture-fix.patch"
+    - name: Reclaim abandoned signing workspaces and release completed metadata downloads
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - "$RUNNER_TEMP/ipa16-storage-fix.patch" <<'STORAGE_PATCH'
+        import base64,gzip,pathlib,sys,hashlib
+        raw=gzip.decompress(base64.b64decode('''
+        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
+        '''))
+        assert hashlib.sha256(raw).hexdigest()=="cc9b783d3c245ab0da2c0672da91d4f63b8e8e7e4bc83713621f8b0b17e6d582"
+        pathlib.Path(sys.argv[1]).write_bytes(raw)
+        STORAGE_PATCH
+        git apply --check "$RUNNER_TEMP/ipa16-storage-fix.patch"
+        git apply "$RUNNER_TEMP/ipa16-storage-fix.patch"
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
