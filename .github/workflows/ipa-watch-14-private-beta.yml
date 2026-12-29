@@ -1,8 +1,8 @@
-name: IPA Watch 1.4 Beta23 Smart TV catalogs private beta
+name: IPA Watch 1.4 Beta24 Device parity private beta
 'on':
   push:
     branches:
-    - validation/ipa-watch-23-smart-tv-catalog-20261229
+    - validation/ipa-watch-24-device-parity-20261229
 permissions:
   contents: read
 jobs:
@@ -1634,19 +1634,19 @@ jobs:
         python3 "$RUNNER_TEMP/apply-dns-recovery.py" "$GITHUB_WORKSPACE"
     - uses: actions/checkout@v4
       with:
-        ref: 83120e6ad3ce66193a1877077a21349985e57129
-        path: smart-tv-beta23
+        ref: 1f0aeb656d85a1a3e6e48286e19c326e546b0f57
+        path: smart-tv-beta24
         persist-credentials: false
     - name: Apply Smart TV featured catalog and nine-language UI
       shell: bash
       run: |
         set -euo pipefail
-        test "$(git -C smart-tv-beta23 rev-parse HEAD)" = 83120e6ad3ce66193a1877077a21349985e57129
-        python3 - "$RUNNER_TEMP/smart-tv-beta23" <<'PY_CATALOG'
+        test "$(git -C smart-tv-beta24 rev-parse HEAD)" = 1f0aeb656d85a1a3e6e48286e19c326e546b0f57
+        python3 - "$RUNNER_TEMP/smart-tv-beta24" <<'PY_CATALOG'
         import base64,hashlib,pathlib,sys,zipfile,io
         dest=pathlib.Path(sys.argv[1]); dest.mkdir()
-        data=base64.b64decode(pathlib.Path('smart-tv-beta23/.github/validation/smart-tv-beta23-overlay.b64').read_text(),validate=True)
-        assert hashlib.sha256(data).hexdigest()=='3a0f12457cdf0b723df82109a624f0a33e0be22fbc2c31ba7477913bde12b3d0'
+        data=base64.b64decode(pathlib.Path('smart-tv-beta24/.github/validation/smart-tv-beta24-overlay.b64').read_text(),validate=True)
+        assert hashlib.sha256(data).hexdigest()=='5274266cb09c5b8dded9e12cbed16ac0dc999b087b9a3cd58de8d005460f242b'
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             assert z.testzip() is None
             for member in z.infolist():
@@ -1655,10 +1655,11 @@ jobs:
                 assert not member.filename.lower().endswith(('.ipa','.mobileprovision','.p12','.key'))
             z.extractall(dest)
         PY_CATALOG
-        python3 "$RUNNER_TEMP/smart-tv-beta23/apply.py" "$RUNNER_TEMP/smart-tv-beta23"
+        python3 "$RUNNER_TEMP/smart-tv-beta24/apply.py" "$RUNNER_TEMP/smart-tv-beta24"
         ruby -ryaml -e 'p=ARGV[0]; x=YAML.load_file(p); t=x.fetch("targets").fetch("IPAWatch"); a=t.fetch("sources"); abort "unexpected sources" unless a.is_a?(Array); a << {"path"=>"SmartTVResources","type"=>"folder","buildPhase"=>"resources"}; File.write(p,YAML.dump(x))' ios/project.yml
         grep -Fq 'SmartTVFeaturedView(store: store, accent: themeAccent)' ios/Sources/WatchView.swift
         grep -Fq 'func trackSmartTVSuggestion' ios/Sources/IPAWatchApp.swift
+        grep -Fq 'SmartTVDeviceGuides(accent: accent)' ios/Sources/AndroidTVDevicesView.swift
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -1862,7 +1863,7 @@ jobs:
         xcodebuild build -project ios/IPAWatch.xcodeproj -scheme IPAWatch \
           -clonedSourcePackagesDirPath "$RUNNER_TEMP/ipawatch-source-packages" -skipPackageUpdates -disableAutomaticPackageResolution \
           -configuration Release -destination 'generic/platform=iOS' \
-          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=23 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_APPLE_TV_PAIRING IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
+          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=24 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_APPLE_TV_PAIRING IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
           SWIFT_OBJC_BRIDGING_HEADER="$library/ffi/idevice.h" \
           OTHER_LDFLAGS="$archive -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation"
         app="$build_dir/Build/Products/Release-iphoneos/IPAWatch.app"
@@ -1890,7 +1891,7 @@ jobs:
         grep -Fq 'direct-scan-loading' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: direct-scan-loading' >&2; exit 1; }
         grep -Fq 'https://www.reddit.com/user/3ameral3otaibi/' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: https://www.reddit.com/user/3ameral3otaibi/' >&2; exit 1; }
         test ! -d "$app/PlugIns/InventoryTunnelProbe.appex"
-        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 23
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 24
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 1.4
 
         plist="$app/Info.plist"
@@ -1990,12 +1991,12 @@ jobs:
         import sys
         source=Path('beta-overlay/.github/validation/package-release-138.py').read_text()
         assert 'CFBundleShortVersionString"]=="1.3.8"' in source
-        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="23"'))
+        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="24"'))
         PY_PACKAGE
         stage="$RUNNER_TEMP/ipa14-private"
         mkdir -p "$stage" "$RUNNER_TEMP/ipa14-encrypted"
-        python3 "$RUNNER_TEMP/package-18.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta23-unsigned.ipa"
-        python3 - "$stage/IPA-Watch-1.4-beta23-unsigned.ipa" <<'PY_BACKGROUND'
+        python3 "$RUNNER_TEMP/package-18.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta24-unsigned.ipa"
+        python3 - "$stage/IPA-Watch-1.4-beta24-unsigned.ipa" <<'PY_BACKGROUND'
         import plistlib, sys
         from zipfile import ZipFile
         with ZipFile(sys.argv[1]) as z:
@@ -2011,11 +2012,11 @@ jobs:
                     assert q[key], (lang,key)
                 for key in ('local-install-receipt-pending','local-install-receipt-verified','local-install-receipt-failed'):
                     assert q[key], (lang,key)
-            assert str(p['CFBundleVersion']) == '23'
+            assert str(p['CFBundleVersion']) == '24'
             import json,hashlib
             resource='Payload/IPAWatch.app/SmartTVResources/'
             catalog=json.loads(z.read(resource+'ipa-smart-tv-catalog.json'))
-            assert [q['id'] for q in catalog]==['IOS','TVOS','PHONE','ANDROID','TIZEN','WEBOS','ROKU','VIDAA']
+            assert [q['id'] for q in catalog]==['IOS','TVOS','PHONE','ANDROID','TIZEN','WEBOS','ROKU']
             assert all(q['iptv'] for q in catalog)
             for platform in catalog:
                 for entry in platform['apps']+platform['iptv']+platform['tools']:
@@ -2031,7 +2032,7 @@ jobs:
 
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
-        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta23-unsigned.ipa > SHA256SUMS.txt)
+        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta24-unsigned.ipa > SHA256SUMS.txt)
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
@@ -2062,13 +2063,13 @@ jobs:
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
         test -x "$ssl"
-        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta23-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
-        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta23-private-results.cms"
+        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta24-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
+        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta24-private-results.cms"
         echo 'Encrypted private beta ready; no cleartext artifact uploaded.'
     - name: Upload encrypted private result only
       uses: actions/upload-artifact@v4
       with:
-        name: IPA-Watch-1.4-beta23-private-encrypted-results
-        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta23-private-results.cms
+        name: IPA-Watch-1.4-beta24-private-encrypted-results
+        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta24-private-results.cms
         retention-days: 3
         if-no-files-found: error
