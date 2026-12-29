@@ -63,6 +63,7 @@ const words = {
     tokenSet: 'Using a GitHub token.', tokenUnset: 'Using GitHub without a token.',
     tokenHTTPS: 'A secure HTTPS connection is required to use a token.',
     rate: 'GitHub API requests paused until', unauthorized: 'GitHub rejected the token. Replace or clear it in Settings.',
+    tokenInvalidated: 'GitHub rejected the token. Switched back to public checks.',
     forbidden: 'GitHub denied access to this repository.',
     feed: 'From GitHub’s Atom feed.', redirect: 'From GitHub’s latest-release redirect.',
     edit: 'Edit installed version', done: 'Done', channel: 'Release channel',
@@ -123,6 +124,7 @@ const words = {
     tokenSet: 'يُستخدم رمز وصول GitHub.', tokenUnset: 'يُستخدم GitHub بدون رمز وصول.',
     tokenHTTPS: 'استخدام رمز الوصول يتطلب اتصال HTTPS آمناً.',
     rate: 'طلبات GitHub متوقفة مؤقتاً حتى', unauthorized: 'رفض GitHub الرمز. استبدله أو امسحه من الإعدادات.',
+    tokenInvalidated: 'رفض GitHub الرمز. عاد التطبيق إلى الفحوصات العامة.',
     forbidden: 'رفض GitHub الوصول إلى هذا المستودع.',
     feed: 'من موجز Atom في GitHub.', redirect: 'من رابط أحدث إصدار في GitHub.',
     edit: 'عدّل الإصدار المثبّت', done: 'تم', channel: 'قناة الإصدار',
@@ -272,6 +274,13 @@ let importResult, importing = false, appList = 'installed', automatic = true, la
 let shareFile;
 const pending = new Set(), errors = new Map();
 const client = new ReleaseClient();
+client.onAuthFailure = () => {
+  tokenQuota = undefined;
+  tokenError = 'unauthorized';
+  notice = 'tokenInvalidated';
+  errors.clear();
+  render();
+};
 const sourceClient = new SourceClient();
 const websiteClient = new WebsiteClient();
 const discovery = new SourceDiscovery({ catalogs: sourceClient, websites: websiteClient, releases: client, storage: localStorage });
@@ -886,7 +895,7 @@ function render() {
   for (const option of byId('channel').options) option.textContent = t(option.value);
   byId('token-help').textContent = t(tokenAllowed ? 'tokenHelp' : 'tokenHTTPS');
   byId('token-state').textContent = t(client.hasToken ? 'tokenSet' : 'tokenUnset');
-  byId('token').disabled = byId('token-save').disabled = !tokenAllowed || checkingAll || pending.size > 0;
+  byId('token').disabled = byId('token-save').disabled = !tokenAllowed || checkingAll || pending.size > 0 || testingToken;
   byId('token-remove').disabled = !client.hasToken || checkingAll || pending.size > 0 || testingToken;
   byId('token-save').disabled ||= testingToken;
   byId('test-token').disabled = !client.hasToken || testingToken;
@@ -2322,20 +2331,29 @@ function onCooldownTimer() {
   else render();
 }
 
-byId('github-settings').onsubmit = event => {
+byId('github-settings').onsubmit = async event => {
   event.preventDefault();
-  if (!tokenAllowed || pending.size || checkingAll) return;
+  if (!tokenAllowed || pending.size || checkingAll || testingToken) return;
   const token = byId('token').value.trim();
   byId('token').value = '';
-  if (!token || /\s/.test(token)) return;
-  client.setToken(token);
+  if (!token || /\s/.test(token) || token.length > 256) return;
+  testingToken = true;
   tokenQuota = tokenError = undefined;
-  errors.clear();
   render();
+  try {
+    tokenQuota = await client.verifyToken(token);
+    client.setToken(token);
+    errors.clear();
+    notice = '';
+  } catch (error) {
+    tokenError = ['unauthorized', 'forbidden', 'limited'].includes(error.message) ? error.message : 'failed';
+    if (tokenError === 'unauthorized') notice = 'tokenInvalidated';
+  } finally { testingToken = false; render(); }
 };
 byId('token-remove').onclick = () => {
   client.setToken('');
   tokenQuota = tokenError = undefined;
+  if (notice === 'tokenInvalidated') notice = '';
   client.blockedUntil = anonymousReset;
   errors.clear();
   render();

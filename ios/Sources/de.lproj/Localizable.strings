@@ -36,6 +36,7 @@
 "token-unset" = "Verwendung von GitHub ohne Token.";
 "keychain" = "Das Token im Schlüsselbund konnte nicht aktualisiert werden.";
 "unauthorized" = "GitHub hat das Token abgelehnt. Ersetzen oder löschen Sie es in den Einstellungen.";
+"token-invalidated" = "GitHub hat das Token abgelehnt. Öffentliche Prüfungen werden wieder verwendet.";
 "forbidden" = "GitHub hat den Zugriff auf dieses Repository verweigert.";
 "GitHub API requests paused until %@" = "GitHub-API-Anfragen wurden bis %@ angehalten";
 "feed" = "Aus dem Atom-Feed von GitHub.";

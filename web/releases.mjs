@@ -47,6 +47,14 @@ export function rateLimit(headers, status, message, now) {
   return { limited, retryAt: until || now + 60_000 };
 }
 
+export function authFailure(headers, status, message = '') {
+  if (status === 401) return 'unauthorized';
+  if (status !== 403 || rateLimit(headers, status, message, Date.now())) return null;
+  const sso = headers.get('x-github-sso')?.trim().toLowerCase() ?? '';
+  if (sso.startsWith('required') || /saml|not accessible|permission|bad credentials/i.test(message)) return 'unauthorized';
+  return null;
+}
+
 export function releaseTag(url, repo) {
   if (!githubURL(url)) return null;
   const path = new URL(url).pathname;
@@ -88,6 +96,7 @@ export class ReleaseClient {
   #redirectUnavailable = false;
   #comparisons = new Map();
   blockedUntil = 0;
+  onAuthFailure = null;
 
   constructor(fetcher = globalThis.fetch.bind(globalThis), clock = Date.now, parseAtom = atomRelease) {
     this.fetcher = fetcher;
@@ -102,13 +111,23 @@ export class ReleaseClient {
     this.blockedUntil = 0;
   }
 
-  async testToken() {
-    if (!this.#token) throw releaseError('unauthorized');
+  #invalidateAuth(reason) {
+    const hadToken = this.hasToken;
+    this.#token = '';
+    this.blockedUntil = 0;
+    if (hadToken) this.onAuthFailure?.(reason);
+  }
+
+  async verifyToken(token) {
+    if (!token) throw releaseError('unauthorized');
     const response = await this.fetcher('https://api.github.com/rate_limit', {
-      headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + this.#token },
+      headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token, 'X-GitHub-Api-Version': '2022-11-28' },
       cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000)
     });
-    if (response.status === 401) throw releaseError('unauthorized');
+    const message = response.status === 403
+      ? (await response.json().catch(() => ({})))?.message ?? '' : '';
+    const auth = authFailure(response.headers, response.status, message);
+    if (auth) throw releaseError(auth);
     if (response.status === 429 || response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
       throw releaseError('limited');
     }
@@ -117,6 +136,15 @@ export class ReleaseClient {
     const quota = (await response.json()).resources?.core;
     if (!quota || ![quota.limit, quota.remaining, quota.reset].every(Number.isFinite)) throw releaseError('failed');
     return quota;
+  }
+
+  async testToken() {
+    if (!this.#token) throw releaseError('unauthorized');
+    try { return await this.verifyToken(this.#token); }
+    catch (error) {
+      if (error.message === 'unauthorized') this.#invalidateAuth('unauthorized');
+      throw error;
+    }
   }
 
   check(repo, cached, feed, channel = 'stable', refresh = false) {
@@ -143,7 +171,7 @@ export class ReleaseClient {
     } catch (error) {
       warning = ['limited', 'missing', 'unauthorized', 'forbidden'].includes(error.message)
         ? error : releaseError('failed');
-      if (['unauthorized', 'forbidden'].includes(warning.message)) throw warning;
+      if (warning.message === 'missing') throw warning;
     }
 
     if (feed?.channel === channel && fresh(feed, now, feedTTL)) return { feed, warning };
@@ -185,10 +213,16 @@ export class ReleaseClient {
     let relation = this.#comparisons.get(key);
     if (!relation) {
       try {
-        const headers = { Accept: 'application/vnd.github+json' };
+        const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
         if (this.#token) headers.Authorization = 'Bearer ' + this.#token;
         const response = await this.fetcher('https://api.github.com/repos/' + repo + '/compare/' + base + '...' + head + '?per_page=1',
           { headers, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(6500) });
+        const message = response.status === 403
+          ? (await response.json().catch(() => ({})))?.message ?? '' : '';
+        if (this.#token && authFailure(response.headers, response.status, message)) {
+          this.#invalidateAuth('unauthorized');
+          return release;
+        }
         const rate = rateLimit(response.headers, response.status, '', this.clock());
         if (rate) this.blockedUntil = rate.retryAt;
         if (!response.ok) return release;
@@ -202,12 +236,12 @@ export class ReleaseClient {
     return relation ? { ...release, rolling: { ...release.rolling, comparedFrom: base, relation } } : release;
   }
 
-  async #request(repo, cached, channel) {
-    const headers = { Accept: 'application/vnd.github+json' };
-    if (this.#token) headers.Authorization = `Bearer ${this.#token}`;
+  async #request(repo, cached, channel, anonymous = false) {
+    const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    if (this.#token && !anonymous) headers.Authorization = `Bearer ${this.#token}`;
     if (cached?.etag) headers['If-None-Match'] = cached.etag;
     const response = await this.fetcher(`https://api.github.com/repos/${repo}/releases?per_page=100`, {
-      headers, cache: 'no-store', credentials: 'omit', redirect: this.#token ? 'error' : 'follow',
+      headers, cache: 'no-store', credentials: 'omit', redirect: this.#token && !anonymous ? 'error' : 'follow',
       signal: AbortSignal.timeout(10000)
     });
     const message = response.status === 403
@@ -216,6 +250,10 @@ export class ReleaseClient {
     const rate = rateLimit(response.headers, response.status, message ?? '', now);
     if (rate) this.blockedUntil = rate.retryAt;
     if (rate?.limited) throw releaseError('limited', rate.retryAt);
+    if (!anonymous && this.hasToken && authFailure(response.headers, response.status, message ?? '')) {
+      this.#invalidateAuth('unauthorized');
+      return this.#request(repo, cached, channel, true);
+    }
     if (response.status === 304 && cached) {
       return { ...cached, checked: new Date(now).toISOString() };
     }

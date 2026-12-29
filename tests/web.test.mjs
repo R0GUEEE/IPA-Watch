@@ -1130,3 +1130,81 @@ test('Mori and VidGrab are suggested only in Entertainment on iOS and web', asyn
     }
   }
 });
+
+test('rejected GitHub tokens are cleared and public checks continue anonymously', async () => {
+  const { authFailure } = await import('../web/releases.mjs');
+  assert.equal(authFailure(new Headers(), 401, 'Bad credentials'), 'unauthorized');
+  assert.equal(authFailure(new Headers({ 'x-github-sso': 'required; url=https://github.com/orgs/x/sso' }), 403, ''), 'unauthorized');
+  assert.equal(authFailure(new Headers(), 403, 'Resource not accessible by integration'), 'unauthorized');
+  assert.equal(authFailure(new Headers(), 403, 'Forbidden'), null);
+  const now = Date.UTC(2026, 0, 1);
+  assert.equal(authFailure(new Headers({ 'x-ratelimit-remaining': '0' }), 403, 'API rate limit exceeded'), null);
+
+  const calls = [], invalidations = [];
+  const client = new ReleaseClient(async (url, options) => {
+    calls.push({ url, auth: options.headers.Authorization });
+    if (url.endsWith('/rate_limit')) {
+      if (options.headers.Authorization === 'Bearer stale') return new Response('', { status: 401 });
+      return Response.json({ resources: { core: { limit: 5000, remaining: 4999, reset: now / 1000 } } });
+    }
+    if (options.headers.Authorization === 'Bearer stale') {
+      return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+    }
+    return Response.json([{ tag_name: 'v2', html_url: 'https://github.com/a/b/releases/tag/v2', assets: [] }]);
+  }, () => now);
+  client.onAuthFailure = reason => invalidations.push(reason);
+  client.setToken('stale');
+  await assert.rejects(() => client.testToken(), /unauthorized/);
+  assert.equal(client.hasToken, false);
+  assert.deepEqual(invalidations, ['unauthorized']);
+
+  client.setToken('stale');
+  invalidations.length = 0;
+  const { release, warning } = await client.check('a/b');
+  assert.equal(warning, undefined);
+  assert.equal(release.tag, 'v2');
+  assert.equal(client.hasToken, false);
+  assert.deepEqual(invalidations, ['unauthorized']);
+  assert.equal(calls.filter(call => call.url.includes('/releases')).length, 2);
+  assert.equal(calls.at(-1).auth, undefined);
+});
+
+test('SAML-protected tokens fall back to public checks and verifyToken preserves the active token', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  let mode = 'saml';
+  const client = new ReleaseClient(async (_url, options) => {
+    const auth = options.headers.Authorization;
+    if (mode === 'saml' && auth === 'Bearer unssso') {
+      return new Response(JSON.stringify({ message: 'Resource protected by organization SAML enforcement' }),
+        { status: 403, headers: { 'x-github-sso': 'required; url=https://github.com/orgs/x/sso' } });
+    }
+    if (mode === 'verify') return new Response('', { status: 401 });
+    return Response.json([{ tag_name: 'v3', html_url: 'https://github.com/a/b/releases/tag/v3', assets: [] }]);
+  }, () => now);
+  const reasons = [];
+  client.onAuthFailure = reason => reasons.push(reason);
+  client.setToken('unssso');
+  const { release } = await client.check('a/b');
+  assert.equal(release.tag, 'v3');
+  assert.equal(client.hasToken, false);
+  assert.deepEqual(reasons, ['unauthorized']);
+
+  client.setToken('valid');
+  reasons.length = 0;
+  mode = 'verify';
+  await assert.rejects(() => client.verifyToken('bad'), /unauthorized/);
+  assert.equal(client.hasToken, true);
+  assert.deepEqual(reasons, []);
+});
+
+test('public Atom fallback works when GitHub returns 401 without a token', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  const client = new ReleaseClient(async url => url.startsWith('https://api.github.com/')
+    ? new Response('', { status: 401 })
+    : new Response('<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>v4</title><link href="https://github.com/a/b/releases/tag/v4"/></entry></feed>'),
+  () => now, (_text, repo, _checked, channel) => ({ tag: 'v4', channel, url: `https://github.com/${repo}/releases/tag/v4`,
+    checked: new Date(now).toISOString(), assets: [] }));
+  const { feed, warning } = await client.check('a/b');
+  assert.equal(feed.tag, 'v4');
+  assert.equal(warning.message, 'unauthorized');
+});

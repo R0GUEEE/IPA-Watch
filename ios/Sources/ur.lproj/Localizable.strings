@@ -36,6 +36,7 @@
 "token-unset" = "بغیر ٹوکن کے GitHub استعمال کرنا۔";
 "keychain" = "کیچین میں ٹوکن کو اپ ڈیٹ نہیں کیا جا سکا۔";
 "unauthorized" = "GitHub نے ٹوکن کو مسترد کر دیا۔ اسے سیٹنگز میں تبدیل کریں یا صاف کریں۔";
+"token-invalidated" = "GitHub نے ٹوکن مسترد کر دیا۔ عوامی چیک پر واپس آ گیا۔";
 "forbidden" = "GitHub نے اس ذخیرہ تک رسائی سے انکار کر دیا۔";
 "GitHub API requests paused until %@" = "GitHub API کی درخواستیں %@ تک موقوف ہیں۔";
 "feed" = "GitHub کی ایٹم فیڈ سے۔";

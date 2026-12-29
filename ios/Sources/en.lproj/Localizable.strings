@@ -36,6 +36,7 @@
 "token-unset" = "Using GitHub without a token.";
 "keychain" = "Could not update the token in Keychain.";
 "unauthorized" = "GitHub rejected the token. Replace or clear it in Settings.";
+"token-invalidated" = "GitHub rejected the token. Switched back to public checks.";
 "forbidden" = "GitHub denied access to this repository.";
 "GitHub API requests paused until %@" = "GitHub API requests paused until %@";
 "feed" = "From GitHub’s Atom feed.";

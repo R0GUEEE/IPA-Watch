@@ -36,6 +36,7 @@
 "token-unset" = "Utilisation de GitHub sans jeton.";
 "keychain" = "Impossible de mettre à jour le jeton dans le trousseau.";
 "unauthorized" = "GitHub a rejeté le jeton. Remplacez-le ou effacez-le dans Paramètres.";
+"token-invalidated" = "GitHub a rejeté le jeton. Retour aux vérifications publiques.";
 "forbidden" = "GitHub a refusé l'accès à ce référentiel.";
 "GitHub API requests paused until %@" = "Requêtes API GitHub suspendues jusqu'à %@";
 "feed" = "À partir du flux Atom de GitHub.";

@@ -36,6 +36,7 @@
 "token-unset" = "يُستخدم GitHub بدون رمز وصول.";
 "keychain" = "تعذّر تحديث الرمز في سلسلة المفاتيح.";
 "unauthorized" = "رفض GitHub الرمز. استبدله أو امسحه من الإعدادات.";
+"token-invalidated" = "رفض GitHub الرمز. عاد التطبيق إلى الفحوصات العامة.";
 "forbidden" = "رفض GitHub الوصول إلى هذا المستودع.";
 "GitHub API requests paused until %@" = "طلبات GitHub متوقفة مؤقتاً حتى %@";
 "feed" = "من موجز Atom في GitHub.";

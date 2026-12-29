@@ -36,6 +36,7 @@
 "token-unset" = "बिना टोकन के GitHub का उपयोग करना।";
 "keychain" = "किचेन में टोकन अपडेट नहीं किया जा सका.";
 "unauthorized" = "GitHub ने टोकन अस्वीकार कर दिया। इसे सेटिंग्स में बदलें या साफ़ करें।";
+"token-invalidated" = "GitHub ने टोकन अस्वीकार कर दिया। सार्वजनिक जाँच पर वापस लौटा दिया गया।";
 "forbidden" = "GitHub ने इस भंडार तक पहुंच से इनकार कर दिया।";
 "GitHub API requests paused until %@" = "GitHub API अनुरोध %@ तक रुके हुए हैं";
 "feed" = "GitHub के एटम फ़ीड से।";

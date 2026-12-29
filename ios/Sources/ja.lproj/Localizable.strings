@@ -36,6 +36,7 @@
 "token-unset" = "トークンなしで GitHub を使用する。";
 "keychain" = "キーチェーンのトークンを更新できませんでした。";
 "unauthorized" = "GitHub はトークンを拒否しました。設定で置き換えるかクリアします。";
+"token-invalidated" = "GitHub がトークンを拒否しました。公開チェックに戻りました。";
 "forbidden" = "GitHub はこのリポジトリへのアクセスを拒否しました。";
 "GitHub API requests paused until %@" = "GitHub API リクエストは %@ まで一時停止されました";
 "feed" = "GitHub の Atom フィードより。";

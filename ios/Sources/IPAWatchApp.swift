@@ -366,6 +366,9 @@ final class WatchStore: ObservableObject {
         self.defaults = defaults
         self.rejectedSourceLinks = defaults.object(forKey: Self.rejectedSourceLinksKey) as? [String: [String: String]] ?? [:]
         self.client = releaseClient ?? ReleaseClient()
+        self.client.onAuthFailure = { [weak self] reason in
+            Task { @MainActor in self?.handleAuthFailure(reason) }
+        }
         self.discovery = SourceDiscovery(defaults: defaults)
         self.notificationDelivery = notificationDelivery ?? SystemNotificationDelivery()
         if let data = defaults.data(forKey: storageKey) {
@@ -1589,16 +1592,37 @@ final class WatchStore: ObservableObject {
         await check(id)
     }
 
-    func setToken(_ token: String?) {
+    func setToken(_ token: String?) async {
         guard pending.isEmpty, !testingToken else { return }
         tokenQuota = nil
         tokenTestError = nil
+        if let token {
+            do { tokenQuota = try await client.verifyToken(token) }
+            catch {
+                tokenTestError = (error as? WatchError)?.rawValue ?? "failed"
+                if tokenTestError == "unauthorized" { notice = "token-invalidated" }
+                return
+            }
+        }
         guard GitHubToken.save(token) else { notice = "keychain"; return }
         notice = nil
         hasToken = token != nil
         client.setToken(token, anonymousReset: anonymousReset)
         defaults.removeObject(forKey: authenticatedResetKey)
         blockedUntil = client.blockedUntil
+        errors.removeAll()
+        scheduleRetry()
+    }
+
+    private func handleAuthFailure(_ reason: WatchError) {
+        guard hasToken else { return }
+        _ = GitHubToken.save(nil)
+        hasToken = false
+        tokenQuota = nil
+        tokenTestError = reason.rawValue
+        notice = "token-invalidated"
+        blockedUntil = client.blockedUntil
+        defaults.removeObject(forKey: authenticatedResetKey)
         errors.removeAll()
         scheduleRetry()
     }
@@ -1610,7 +1634,11 @@ final class WatchStore: ObservableObject {
         tokenTestError = nil
         defer { testingToken = false }
         do { tokenQuota = try await client.testToken() }
-        catch { tokenTestError = (error as? WatchError)?.rawValue ?? "failed" }
+        catch {
+            let key = (error as? WatchError)?.rawValue ?? "failed"
+            tokenTestError = key
+            if key == "unauthorized" { notice = "token-invalidated" }
+        }
     }
 
     func check(_ id: String, refresh: Bool = false) async {

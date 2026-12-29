@@ -36,6 +36,7 @@
 "token-unset" = "토큰 없이 GitHub를 사용합니다.";
 "keychain" = "키체인의 토큰을 업데이트할 수 없습니다.";
 "unauthorized" = "GitHub가 토큰을 거부했습니다. 설정에서 교체하거나 삭제하세요.";
+"token-invalidated" = "GitHub가 토큰을 거부했습니다. 공개 확인으로 돌아갔습니다.";
 "forbidden" = "GitHub가 이 저장소에 대한 액세스를 거부했습니다.";
 "GitHub API requests paused until %@" = "GitHub API 요청은 %@까지 일시 중지됩니다.";
 "feed" = "GitHub의 Atom 피드에서.";

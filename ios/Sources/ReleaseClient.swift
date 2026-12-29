@@ -118,6 +118,7 @@ final class ReleaseClient {
     private let clock: () -> Date
     private var pending: [String: Task<ReleaseResult, Never>] = [:]
     var blockedUntil: Date?
+    var onAuthFailure: ((WatchError) -> Void)?
 
     init(session: URLSession = URLSession(configuration: .ephemeral), clock: @escaping () -> Date = Date.init) {
         self.session = session
@@ -129,14 +130,35 @@ final class ReleaseClient {
         blockedUntil = token == nil ? anonymousReset : nil
     }
 
+    private func authError(_ http: HTTPURLResponse, message: String) -> WatchError? {
+        if http.statusCode == 401 { return .unauthorized }
+        guard http.statusCode == 403, RateLimit(response: http, message: message, now: clock()) == nil else { return nil }
+        let sso = (http.value(forHTTPHeaderField: "X-GitHub-SSO") ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if sso.hasPrefix("required") || message.localizedCaseInsensitiveContains("saml") ||
+            message.localizedCaseInsensitiveContains("not accessible") ||
+            message.localizedCaseInsensitiveContains("permission") ||
+            message.localizedCaseInsensitiveContains("bad credentials") {
+            return .unauthorized
+        }
+        return nil
+    }
+
+    private func invalidateToken(_ reason: WatchError) {
+        guard token != nil else { return }
+        token = nil
+        blockedUntil = nil
+        onAuthFailure?(reason)
+    }
+
     struct TokenQuota: Decodable {
         let limit: Int
         let remaining: Int
         let reset: Double
     }
 
-    func testToken() async throws -> TokenQuota {
-        guard let token, !token.isEmpty else { throw WatchError.unauthorized }
+    func verifyToken(_ token: String) async throws -> TokenQuota {
+        guard !token.isEmpty else { throw WatchError.unauthorized }
         struct Resources: Decodable {
             struct Limits: Decodable { let core: TokenQuota }
             let resources: Limits
@@ -145,14 +167,26 @@ final class ReleaseClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        let (data, response) = try await session.data(for: request, delegate: NoRedirects())
         guard let http = response as? HTTPURLResponse, http.url?.host == "api.github.com" else { throw WatchError.failed }
+        let message = http.statusCode == 403
+            ? ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String ?? "" : ""
+        if let auth = authError(http, message: message) { throw auth }
         switch http.statusCode {
         case 200: return try JSONDecoder().decode(Resources.self, from: data).resources.core
-        case 401: throw WatchError.unauthorized
         case 429: throw WatchError.limited
         case 403: throw http.value(forHTTPHeaderField: "x-ratelimit-remaining") == "0" ? WatchError.limited : WatchError.forbidden
         default: throw WatchError.failed
+        }
+    }
+
+    func testToken() async throws -> TokenQuota {
+        guard let token, !token.isEmpty else { throw WatchError.unauthorized }
+        do { return try await verifyToken(token) }
+        catch {
+            if let error = error as? WatchError, error == .unauthorized { invalidateToken(error) }
+            throw error
         }
     }
 
@@ -183,7 +217,7 @@ final class ReleaseClient {
             return ReleaseResult(release: try await fetchRelease(repo, cached: current, channel: channel))
         } catch {
             warning = (error as? WatchError) ?? .failed
-            if [.missing, .unauthorized, .forbidden].contains(warning) { return ReleaseResult(warning: warning) }
+            if warning == .missing { return ReleaseResult(warning: warning) }
         }
         if let feed, feed.channel == channel, (repo != "biolend83/tubehaus" || tubeHausAppReleaseTag(feed.tag)),
            let checked = feed.checked, (0..<300).contains(now.timeIntervalSince(checked)) {
@@ -228,9 +262,13 @@ final class ReleaseClient {
         if relation == nil, let url = URL(string: "https://api.github.com/repos/\(repo)/compare/\(base)...\(head)?per_page=1") {
             var request = URLRequest(url: url, timeoutInterval: 7)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
             if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
             if let (data, response) = try? await session.data(for: request, delegate: NoRedirects()),
                let http = response as? HTTPURLResponse {
+                let message = http.statusCode == 403
+                    ? ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String ?? "" : ""
+                if token != nil, let auth = authError(http, message: message) { invalidateToken(auth); return release }
                 if let rate = RateLimit(response: http, message: "", now: clock()) { blockedUntil = max(blockedUntil ?? rate.retryAt, rate.retryAt) }
                 if http.statusCode == 200, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let found = json["status"] as? String, ["ahead", "behind", "diverged", "identical"].contains(found) {
@@ -247,13 +285,15 @@ final class ReleaseClient {
         return result
     }
 
-    private func fetchRelease(_ repo: String, cached: Release?, channel: ReleaseChannel) async throws -> Release {
+    private func fetchRelease(_ repo: String, cached: Release?, channel: ReleaseChannel,
+                              anonymous: Bool = false) async throws -> Release {
         let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=100")!
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue(cached?.etag, forHTTPHeaderField: "If-None-Match")
-        if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await session.data(for: request, delegate: token == nil ? nil : NoRedirects())
+        if let token, !anonymous { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await session.data(for: request, delegate: token == nil || anonymous ? nil : NoRedirects())
         guard let http = response as? HTTPURLResponse else { throw WatchError.failed }
         let message = http.statusCode == 403
             ? ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String ?? "" : ""
@@ -261,6 +301,10 @@ final class ReleaseClient {
         if let rate = RateLimit(response: http, message: message, now: now) {
             blockedUntil = max(blockedUntil ?? rate.retryAt, rate.retryAt)
             if rate.limited { throw WatchError.limited }
+        }
+        if !anonymous, token != nil, let auth = authError(http, message: message) {
+            invalidateToken(auth)
+            return try await fetchRelease(repo, cached: cached, channel: channel, anonymous: true)
         }
         switch http.statusCode {
         case 304:

@@ -2897,12 +2897,13 @@ struct WatchView: View {
                     guard !token.isEmpty, token.count <= 256, !token.contains(where: { $0.isWhitespace }) else { return }
                     tokenInput = ""
                     dismissSettingsKeyboard()
-                    store.setToken(token)
+                    Task { await store.setToken(token) }
                 }
+                .disabled(store.testingToken)
                 if store.hasToken {
                     Button("token-remove", role: .destructive) {
                         tokenInput = ""
-                        store.setToken(nil)
+                        Task { await store.setToken(nil) }
                     }
                 }
             } label: {
