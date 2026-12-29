@@ -1655,6 +1655,27 @@ jobs:
                 assert not member.filename.lower().endswith(('.ipa','.mobileprovision','.p12','.key'))
             z.extractall(dest)
         PY_CATALOG
+        python3 - "$RUNNER_TEMP/smart-tv-beta25" <<'PY_B25_CORRECTION'
+        from pathlib import Path
+        import sys,json
+        root=Path(sys.argv[1])
+        p=root/"apply.py"; s=p.read_text()
+        a='assert len(re.findall(pattern,s,re.M))==1'; b='assert len(re.findall(pattern,s,re.M))<=1'; c='    s=re.sub(pattern,'; d='    if not re.search(pattern,s,re.M): s += "\\n"+json.dumps("local-sign-workspace")+" = "+json.dumps(title,ensure_ascii=False)+";\\n"\n    s=re.sub(pattern,'
+        assert s.count(a)==1 and s.count(c)==1
+        p.write_text(s.replace(a,b,1).replace(c,d,1))
+        p=root/"SmartTVPackageDownload.swift"; s=p.read_text()
+        j='        case ("moonfin-client/roku","ROKU"):'; k='        case ("jellyfin/jellyfin-roku","ROKU"): return #"^jellyfin-roku-[0-9.]+\\.zip$"#\n        case ("moonfin-client/roku","ROKU"):'
+        assert s.count(j)==1
+        p.write_text(s.replace(j,k,1))
+        p=root/"resources/ipa-smart-tv-catalog.json"; d=json.loads(p.read_text())
+        found=0
+        for g in d:
+            for e in g["apps"]:
+                if g["id"]=="ROKU" and e["name"]=="Jellyfin":
+                    e["url"]="https://github.com/jellyfin/jellyfin-roku/releases"; found+=1
+        assert found==1
+        p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+"\n")
+        PY_B25_CORRECTION
         python3 "$RUNNER_TEMP/smart-tv-beta25/apply.py" "$RUNNER_TEMP/smart-tv-beta25"
         ruby -ryaml -e 'p=ARGV[0]; x=YAML.load_file(p); t=x.fetch("targets").fetch("IPAWatch"); a=t.fetch("sources"); abort "unexpected sources" unless a.is_a?(Array); a << {"path"=>"SmartTVResources","type"=>"folder","buildPhase"=>"resources"}; File.write(p,YAML.dump(x))' ios/project.yml
         grep -Fq 'SmartTVFeaturedView(store: store, accent: themeAccent)' ios/Sources/WatchView.swift
