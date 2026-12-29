@@ -1,4 +1,4 @@
-name: IPA Watch 1.4 Beta21 TV install progress and platform cards private beta
+name: IPA Watch 1.4 Beta22 DNS recovery private beta
 'on':
   push:
     branches:
@@ -1409,6 +1409,229 @@ jobs:
         pathlib.Path(sys.argv[1]).write_bytes(raw)
         PY_BETA21_1
         python3 "$RUNNER_TEMP/apply-platform-cards.py" "$GITHUB_WORKSPACE"
+    - name: Recover signed installation from DNS preflight failures
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/apply-dns-recovery.py" <<'BETA22_DNS'
+        #!/usr/bin/env python3
+        """Add safe, explicit retry of the already signed package after DNS preflight fails.
+        No changes to signing, trust, certificate, network settings, or Apple TV.
+        """
+        from pathlib import Path
+        import sys
+        root=Path(sys.argv[1]) if len(sys.argv)>1 else Path('.')
+        p=root/'ios/Sources/LocalSigning.swift'
+        s=p.read_text()
+        def edit(old,new):
+            global s
+            assert s.count(old)==1,(old[:100],s.count(old))
+            s=s.replace(old,new,1)
+        
+        # The original attempt has not launched itms-services when DNS preflight fails.
+        # Recovery is an explicit user action; a pending or verified receipt never qualifies.
+        edit('enum LocalInstallReceipt: Equatable {','''enum LocalDNSRecoveryPolicy {
+            static func isDNSFailure(_ key: String) -> Bool {
+                key == "local-install-diag-dns" || key == "local-install-diag-dns-unavailable"
+            }
+            static func canRetry(dnsFailure: Bool, hasExactTarget: Bool, hasSignedFile: Bool,
+                                 permission: Bool, inProgress: Bool, receipt: LocalInstallReceipt?) -> Bool {
+                dnsFailure && hasExactTarget && hasSignedFile && permission && !inProgress && receipt == .failed
+            }
+        }
+        
+        enum LocalInstallReceipt: Equatable {''')
+        edit('offerPairedInstall = diagnostic == "local-install-diag-dns" || diagnostic == "local-install-diag-dns-unavailable"',
+             'offerPairedInstall = LocalDNSRecoveryPolicy.isDNSFailure(diagnostic)')
+        edit('''            if offerPairedInstall && !preferPairedInstall {
+                        Text("local-paired-dns-guide").font(.caption).foregroundStyle(.secondary)
+                        Button("local-paired-open-settings") { showAdvancedSigning = true }''','''            if offerPairedInstall {
+                        Text("local-dns-retry-help").font(.caption).foregroundStyle(.secondary)
+                        if canRetrySignedInstall {
+                            Button("local-dns-retry-signed") { retrySignedInstall(paired: false) }
+                                .accessibilityIdentifier("ipa-watch-dns-retry-signed")
+                            if DirectInventory.hasPairing {
+                                Button("local-dns-retry-paired") { retrySignedInstall(paired: true) }
+                                    .accessibilityIdentifier("ipa-watch-dns-retry-paired")
+                                Text("local-paired-requires-tunnel").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("local-paired-open-settings") { showAdvancedSigning = true }''')
+        edit('''    private func discardOutput() {
+                signingMotion = nil''','''    private func discardOutput() {
+                offerPairedInstall = false
+                signingMotion = nil''')
+        # Insert before start, using the original receipt logic and signed output.
+        edit('    private func start(exportOnly: Bool = false) {','''#if IPA_WATCH_DIRECT_SCAN && IPA_WATCH_ONDEVICE_INSTALL
+            private var canRetrySignedInstall: Bool {
+                LocalDNSRecoveryPolicy.canRetry(dnsFailure: offerPairedInstall,
+                    hasExactTarget: receiptTarget != nil, hasSignedFile: file != nil,
+                    permission: hasPermission, inProgress: inProgress, receipt: installReceipt)
+            }
+        
+            @MainActor private func retrySignedInstall(paired: Bool) {
+                guard canRetrySignedInstall, let signed = file, let target = receiptTarget,
+                      (!paired || DirectInventory.hasPairing) else { return }
+                let motionID = UUID()
+                let wasLocalInput = signingMotion?.localInput ?? (source == nil)
+                offerPairedInstall = false
+                receiptAttempt = motionID
+                installReceipt = nil
+                receiptBannerID = nil
+                receiptChecking = false
+                receiptAutoScheduled = false
+                receiptAutoChecked = false
+                receiptReturnBannerShown = false
+                status = nil
+                phase = "local-sign-preparing-install"
+                signingMotion = IPAWatchSigningMotion(id: motionID, localInput: wasLocalInput,
+                    exportOnly: false, stage: .install, outcome: .running)
+                Task { @MainActor in
+                    defer {
+                        if signingMotion?.id == motionID && signingMotion?.outcome == .running {
+                            signingMotion?.outcome = .stopped
+                        }
+                        if receiptAttempt == motionID, installReceipt == nil,
+                           signingMotion?.outcome != .handingOff {
+                            publishReceipt(.failed, attempt: motionID)
+                        }
+                        phase = nil
+                    }
+                    // Only the same verified output in the user-owned IPA directory
+                    // qualifies. A missing, changed or TV package cannot be submitted.
+                    do {
+                        guard IPAUserFiles.application.containsRegularIPA(signed),
+                              try await Task.detached(priority: .userInitiated, operation: { () -> LocalInstallReceiptTarget? in
+                                  guard try IPAMetadata.read(signed).platform != .tvOS else { return nil }
+                                  return try LocalInstallReceiptTarget.read(signed)
+                              }).value == target else {
+                            status = "local-dns-retry-file-changed"
+                            return
+                        }
+                    } catch {
+                        status = "local-dns-retry-file-changed"
+                        return
+                    }
+                    guard hasPermission, file == signed else { return }
+                    if paired {
+                        // Opt-in button is a single explicit request, not a setting change.
+                        // DirectInventory retains its verified device/IPA checks.
+                        phase = "local-paired-installing"
+                        do {
+                            try await DirectInventory.installSignedPackage(signed, expectedBundleID: target.bundleID)
+                            signingMotion?.outcome = .verified
+                            status = "local-paired-verified"
+                            publishReceipt(.verified, attempt: motionID)
+                        } catch let failure as PairedInstallFailure {
+                            status = LocalizedStringKey(failure.rawValue)
+                            if failure == .submitted {
+                                signingMotion?.outcome = .confirmIOS
+                                publishReceipt(.pending, attempt: motionID)
+                            } else {
+                                // All typed non-submitted failures occur before submission.
+                                offerPairedInstall = true
+                                publishReceipt(.failed, attempt: motionID)
+                            }
+                        } catch {
+                            status = "local-paired-unavailable"
+                            publishReceipt(.failed, attempt: motionID)
+                        }
+                        return
+                    }
+                    do {
+                        let launch = try await LoopbackInstallCoordinator.shared.start(
+                            signedIPA: signed, expectedBundleID: target.bundleID)
+                        signingMotion?.outcome = .handingOff
+                        openURL(launch) { accepted in
+                            guard receiptAttempt == motionID else { return }
+                            signingMotion?.outcome = accepted ? .confirmIOS : .stopped
+                            status = accepted ? "local-sign-confirm-ios" : "local-sign-install-request-failed"
+                            publishReceipt(accepted ? .pending : .failed, attempt: motionID)
+                        }
+                    } catch {
+                        let diagnostic = LocalInstallDiagnostics.key(for: error)
+                        status = LocalizedStringKey(diagnostic)
+                        offerPairedInstall = LocalDNSRecoveryPolicy.isDNSFailure(diagnostic)
+                    }
+                }
+            }
+        #endif
+        
+            private func start(exportOnly: Bool = false) {''')
+        p.write_text(s)
+        
+        p=root/'ios/Sources/LoopbackInstallListener.swift'
+        s=p.read_text()
+        # One bounded resolver retry budget, all incorrect destinations stop immediately.
+        edit('''        for attempt in 0..<3 {
+                    try Task.checkCancellation()
+                    outcome = await Task.detached(priority: .utility) { LocalInstallDNS.resolve(checkedHost) }.value
+                    guard outcome == .unavailable, attempt < 2 else { break }
+                    try await Task.sleep(for: .milliseconds(attempt == 0 ? 500 : 1000))
+                }''','''        // Allow a short DNS recovery window without weakening exact loopback
+                // classification or trusting a non-system resolver.
+                let waits = LocalInstallDNS.retryDelaysMilliseconds
+                for attempt in 0...waits.count {
+                    try Task.checkCancellation()
+                    outcome = await Task.detached(priority: .utility) { LocalInstallDNS.resolve(checkedHost) }.value
+                    guard outcome == .unavailable, attempt < waits.count else { break }
+                    try await Task.sleep(for: .milliseconds(waits[attempt]))
+                }''')
+        edit('enum Outcome: Equatable { case local, unavailable, nonLoopback }',
+             'enum Outcome: Equatable { case local, unavailable, nonLoopback }\n\n    static let retryDelaysMilliseconds = [500, 1200, 2500, 4000]')
+        p.write_text(s)
+        
+        # Localized recovery options; errors are honest about system resolution.
+        strings={
+        'en':["The signed app is saved. Retry installation without downloading or signing again, or use the optional paired method.","Retry installation","Install with pairing","The saved signed app was not found or its identity changed. Sign it again before installing."],
+        'ar':["النسخة الموقعة محفوظة. أعد محاولة التثبيت دون تنزيل أو توقيع مجدداً، أو استخدم التثبيت الاختياري بالاقتران.","إعادة محاولة التثبيت","التثبيت بالاقتران","تعذر العثور على النسخة الموقعة أو تغيّرت هويتها. وقّعها مجدداً قبل التثبيت."],
+        'de':["Die signierte App ist gespeichert. Installation erneut versuchen, ohne erneut herunterzuladen oder zu signieren, oder optional die Kopplung nutzen.","Installation erneut versuchen","Mit Kopplung installieren","Die signierte App fehlt oder ihre Identität hat sich geändert. Bitte erneut signieren."],
+        'es':["La app firmada está guardada. Reintenta la instalación sin descargar ni firmar de nuevo, o usa el emparejamiento opcional.","Reintentar instalación","Instalar mediante emparejamiento","La app firmada no se encontró o cambió su identidad. Fírmala de nuevo."],
+        'fr':["L’application signée est conservée. Réessayez sans télécharger ni signer à nouveau, ou utilisez le jumelage facultatif.","Réessayer l’installation","Installer par jumelage","L’application signée est introuvable ou son identité a changé. Signez-la à nouveau."],
+        'hi':["हस्ताक्षरित ऐप सहेजा गया है। फिर से डाउनलोड या हस्ताक्षर किए बिना इंस्टॉल करें, या वैकल्पिक पेयरिंग का उपयोग करें।","इंस्टॉलेशन फिर से करें","पेयरिंग से इंस्टॉल करें","हस्ताक्षरित ऐप नहीं मिला या उसकी पहचान बदल गई। फिर से हस्ताक्षर करें।"],
+        'ja':["署名済みアプリは保存されています。再ダウンロードや再署名をせずに再試行するか、任意のペアリングを使用してください。","インストールを再試行","ペアリングでインストール","署名済みアプリが見つからないか識別情報が変わりました。再署名してください。"],
+        'ko':["서명된 앱이 저장되었습니다. 다시 다운로드하거나 서명하지 않고 설치를 재시도하거나 선택적으로 페어링을 사용하세요.","설치 다시 시도","페어링으로 설치","서명된 앱을 찾을 수 없거나 ID가 변경되었습니다. 다시 서명하세요."],
+        'ur':["دستخط شدہ ایپ محفوظ ہے۔ دوبارہ ڈاؤن لوڈ یا دستخط کے بغیر تنصیب آزمائیں، یا اختیاری پیئرنگ استعمال کریں۔","تنصیب دوبارہ آزمائیں","پیئرنگ سے انسٹال کریں","محفوظ دستخط شدہ ایپ نہیں ملی یا شناخت بدل گئی۔ دوبارہ دستخط کریں۔"]}
+        keys=['local-dns-retry-help','local-dns-retry-signed','local-dns-retry-paired','local-dns-retry-file-changed']
+        for lang,values in strings.items():
+            q=root/'ios/Sources'/f'{lang}.lproj'/'Localizable.strings'
+            old=q.read_text()
+            assert all(k not in old for k in keys)
+            q.write_text(old+'\n'+''.join(f'"{k}" = "{v}";\n' for k,v in zip(keys,values)))
+        q=root/'ios/Tests/LocalInstallDNSRetryTests.swift'
+        s=q.read_text()
+        edit('    func testDNSUnavailableDiagnosticIsSpecific() {','''    func testExplicitRecoveryOnlyAfterFailedDNSPreflight() {
+                let p = LocalDNSRecoveryPolicy.self
+                XCTAssertTrue(p.isDNSFailure("local-install-diag-dns-unavailable"))
+                XCTAssertTrue(p.isDNSFailure("local-install-diag-dns"))
+                XCTAssertFalse(p.isDNSFailure("local-install-diag-probe"))
+                func can(_ dns: Bool = true, _ exact: Bool = true, _ file: Bool = true,
+                         _ permission: Bool = true, _ busy: Bool = false,
+                         _ receipt: LocalInstallReceipt? = .failed) -> Bool {
+                    p.canRetry(dnsFailure: dns, hasExactTarget: exact, hasSignedFile: file,
+                               permission: permission, inProgress: busy, receipt: receipt)
+                }
+                XCTAssertTrue(can())
+                XCTAssertFalse(can(false))
+                XCTAssertFalse(can(true, false))
+                XCTAssertFalse(can(true, true, false))
+                XCTAssertFalse(can(true, true, true, false))
+                XCTAssertFalse(can(true, true, true, true, true))
+                XCTAssertFalse(can(true, true, true, true, false, .pending))
+                XCTAssertFalse(can(true, true, true, true, false, .verified))
+                XCTAssertFalse(can(true, true, true, true, false, nil))
+            }
+        
+            func testRetryDelayBounded() {
+                XCTAssertEqual(LocalInstallDNS.retryDelaysMilliseconds.count, 4)
+                XCTAssertLessThanOrEqual(LocalInstallDNS.retryDelaysMilliseconds.reduce(0,+), 8500)
+            }
+        
+            func testDNSUnavailableDiagnosticIsSpecific() {''')
+        q.write_text(s)
+        BETA22_DNS
+        echo 'b63290aca15d5d856a42a0d6a8c663244da1d4cd913a299e484fb2e7b6f37ab1  '"$RUNNER_TEMP/apply-dns-recovery.py" | shasum -a 256 -c -
+        python3 "$RUNNER_TEMP/apply-dns-recovery.py" "$GITHUB_WORKSPACE"
     - name: Prepare Xcode project
       shell: bash
       timeout-minutes: 15
@@ -1611,7 +1834,7 @@ jobs:
         xcodebuild build -project ios/IPAWatch.xcodeproj -scheme IPAWatch \
           -clonedSourcePackagesDirPath "$RUNNER_TEMP/ipawatch-source-packages" -skipPackageUpdates -disableAutomaticPackageResolution \
           -configuration Release -destination 'generic/platform=iOS' \
-          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=21 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_APPLE_TV_PAIRING IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
+          -derivedDataPath "$build_dir" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.4 CURRENT_PROJECT_VERSION=22 SWIFT_ACTIVE_COMPILATION_CONDITIONS='IPA_WATCH_DIRECT_SCAN IPA_WATCH_APPLE_TV_PAIRING IPA_WATCH_LOCAL_SIGNING IPA_WATCH_ONDEVICE_INSTALL IPA_WATCH_SAVED_INSTALL_TLS IPA_WATCH_WIDGET_SIGNING' ENABLE_DEBUG_DYLIB=NO \
           SWIFT_OBJC_BRIDGING_HEADER="$library/ffi/idevice.h" \
           OTHER_LDFLAGS="$archive -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation"
         app="$build_dir/Build/Products/Release-iphoneos/IPAWatch.app"
@@ -1739,12 +1962,12 @@ jobs:
         import sys
         source=Path('beta-overlay/.github/validation/package-release-138.py').read_text()
         assert 'CFBundleShortVersionString"]=="1.3.8"' in source
-        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="21"'))
+        Path(sys.argv[1]).write_text(source.replace('1.3.8','1.4').replace('str(p["CFBundleVersion"])=="1"', 'str(p["CFBundleVersion"])=="22"'))
         PY_PACKAGE
         stage="$RUNNER_TEMP/ipa14-private"
         mkdir -p "$stage" "$RUNNER_TEMP/ipa14-encrypted"
-        python3 "$RUNNER_TEMP/package-18.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta21-unsigned.ipa"
-        python3 - "$stage/IPA-Watch-1.4-beta21-unsigned.ipa" <<'PY_BACKGROUND'
+        python3 "$RUNNER_TEMP/package-18.py" dist/IPA-Watch-1.4-base-unsigned.ipa ios/Tests/OriginalThemeFixtures "$stage/IPA-Watch-1.4-beta22-unsigned.ipa"
+        python3 - "$stage/IPA-Watch-1.4-beta22-unsigned.ipa" <<'PY_BACKGROUND'
         import plistlib, sys
         from zipfile import ZipFile
         with ZipFile(sys.argv[1]) as z:
@@ -1763,7 +1986,7 @@ jobs:
             assert str(p['CFBundleVersion']) == '21'
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
-        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta21-unsigned.ipa > SHA256SUMS.txt)
+        (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta22-unsigned.ipa > SHA256SUMS.txt)
         tar -C "$stage" -czf "$RUNNER_TEMP/ipa14-results.tar.gz" .
         cat > "$RUNNER_TEMP/ipa14-recipient.pem" <<'CERT'
         -----BEGIN CERTIFICATE-----
@@ -1794,13 +2017,13 @@ jobs:
         CERT
         ssl="$(brew --prefix openssl@3)/bin/openssl"
         test -x "$ssl"
-        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta21-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
-        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta21-private-results.cms"
+        "$ssl" cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/ipa14-results.tar.gz" -out "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta22-private-results.cms" -outform DER "$RUNNER_TEMP/ipa14-recipient.pem"
+        test -s "$RUNNER_TEMP/ipa14-encrypted/IPA-Watch-1.4-beta22-private-results.cms"
         echo 'Encrypted private beta ready; no cleartext artifact uploaded.'
     - name: Upload encrypted private result only
       uses: actions/upload-artifact@v4
       with:
-        name: IPA-Watch-1.4-beta21-private-encrypted-results
-        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta21-private-results.cms
+        name: IPA-Watch-1.4-beta22-private-encrypted-results
+        path: ${{ runner.temp }}/ipa14-encrypted/IPA-Watch-1.4-beta22-private-results.cms
         retention-days: 3
         if-no-files-found: error
