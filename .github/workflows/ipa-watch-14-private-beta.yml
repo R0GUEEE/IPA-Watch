@@ -1862,7 +1862,7 @@ jobs:
         grep -Fq 'direct-scan-loading' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: direct-scan-loading' >&2; exit 1; }
         grep -Fq 'https://www.reddit.com/user/3ameral3otaibi/' "$RUNNER_TEMP/ipa-watch-strings.txt" || { echo 'Missing release marker: https://www.reddit.com/user/3ameral3otaibi/' >&2; exit 1; }
         test ! -d "$app/PlugIns/InventoryTunnelProbe.appex"
-        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 21
+        test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = 22
         test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 1.4
 
         plist="$app/Info.plist"
@@ -1983,7 +1983,7 @@ jobs:
                     assert q[key], (lang,key)
                 for key in ('local-install-receipt-pending','local-install-receipt-verified','local-install-receipt-failed'):
                     assert q[key], (lang,key)
-            assert str(p['CFBundleVersion']) == '21'
+            assert str(p['CFBundleVersion']) == '22'
         print('Background task metadata and all status localizations verified')
         PY_BACKGROUND
         (cd "$stage" && shasum -a 256 IPA-Watch-1.4-beta22-unsigned.ipa > SHA256SUMS.txt)
