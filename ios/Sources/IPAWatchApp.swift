@@ -366,9 +366,6 @@ final class WatchStore: ObservableObject {
         self.defaults = defaults
         self.rejectedSourceLinks = defaults.object(forKey: Self.rejectedSourceLinksKey) as? [String: [String: String]] ?? [:]
         self.client = releaseClient ?? ReleaseClient()
-        self.client.onAuthFailure = { [weak self] reason in
-            Task { @MainActor in self?.handleAuthFailure(reason) }
-        }
         self.discovery = SourceDiscovery(defaults: defaults)
         self.notificationDelivery = notificationDelivery ?? SystemNotificationDelivery()
         if let data = defaults.data(forKey: storageKey) {
@@ -405,6 +402,9 @@ final class WatchStore: ObservableObject {
             if apps[index].normalizeInstalled() { changed = true }
         }
         if changed { save(syncBadge: false) }
+        self.client.onAuthFailure = { [weak self] reason in
+            Task { @MainActor in self?.handleAuthFailure(reason) }
+        }
     }
 
     private func save(syncBadge: Bool = true) {
